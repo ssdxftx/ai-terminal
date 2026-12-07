@@ -55,10 +55,17 @@ type Manager struct {
 	mu          sync.Mutex
 	networkMode string
 	lastUsed    time.Time
+	active      int
+	execSlots   chan struct{}
 
 	sessMu   sync.Mutex
 	sessions map[string]*shellSession
 }
+
+const (
+	maxConcurrentExec = 16
+	maxExecTimeout    = time.Hour
+)
 
 // New builds a manager and probes Docker connectivity.
 func New(cfg *config.Config, store *db.Store) *Manager {
@@ -106,6 +113,81 @@ func (m *Manager) touch() {
 	m.mu.Unlock()
 }
 
+func (m *Manager) beginActivity() {
+	m.mu.Lock()
+	m.active++
+	m.lastUsed = time.Now()
+	m.mu.Unlock()
+}
+
+func (m *Manager) endActivity() {
+	m.mu.Lock()
+	if m.active > 0 {
+		m.active--
+	}
+	m.lastUsed = time.Now()
+	m.mu.Unlock()
+}
+
+func (m *Manager) execSlot(ctx context.Context) (func(), error) {
+	m.mu.Lock()
+	if m.execSlots == nil {
+		m.execSlots = make(chan struct{}, maxConcurrentExec)
+	}
+	slots := m.execSlots
+	m.mu.Unlock()
+	select {
+	case slots <- struct{}{}:
+		return func() { <-slots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func clampExecTimeout(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	if d > maxExecTimeout {
+		return maxExecTimeout
+	}
+	return d
+}
+
+func ensureHostDir(dir, label string) error {
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return fmt.Errorf("create %s: %w", label, err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", label, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s must not be a symbolic link", label)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", label)
+	}
+	return nil
+}
+
+func (m *Manager) wipeRuntime() error {
+	root, err := m.openRuntimeRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, name := range []string{"jobs", "sessions", "transfers", "tmp"} {
+		if err := root.RemoveAll(name); err != nil {
+			return err
+		}
+		if err := root.MkdirAll(name, 0o777); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Ensure makes sure the sandbox container exists and is running.
 func (m *Manager) Ensure(ctx context.Context) (*db.SandboxMeta, error) {
 	if m.cli == nil {
@@ -117,15 +199,12 @@ func (m *Manager) Ensure(ctx context.Context) (*db.SandboxMeta, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if err := os.MkdirAll(m.cfg.SandboxWorkspace, 0o777); err != nil {
-		return nil, fmt.Errorf("create workspace: %w", err)
+	if err := ensureHostDir(m.cfg.SandboxWorkspace, "workspace"); err != nil {
+		return nil, err
 	}
-	_ = os.Chmod(m.cfg.SandboxWorkspace, 0o777)
-	jobsDir := filepath.Join(m.cfg.SandboxWorkspace, ".jobs")
-	if err := os.MkdirAll(jobsDir, 0o777); err != nil {
-		return nil, fmt.Errorf("create jobs dir: %w", err)
+	if err := m.ensureRuntimeDirs(); err != nil {
+		return nil, err
 	}
-	_ = os.Chmod(jobsDir, 0o777)
 
 	if _, _, err := m.cli.ImageInspectWithRaw(ctx, m.cfg.SandboxImage); err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrImageMissing, m.cfg.SandboxImage)
@@ -139,14 +218,16 @@ func (m *Manager) Ensure(ctx context.Context) (*db.SandboxMeta, error) {
 	if meta != nil && meta.ContainerID != "" {
 		insp, err := m.cli.ContainerInspect(ctx, meta.ContainerID)
 		if err == nil {
-			if insp.State != nil && insp.State.Running {
+			if !m.hasRuntimeMount(&insp) {
+				// An older container may lack the private runtime mount.
+				_ = m.cli.ContainerRemove(ctx, meta.ContainerID, container.RemoveOptions{Force: true})
+			} else if insp.State != nil && insp.State.Running {
 				meta.Status = "running"
 				meta.LastUsedAt = time.Now().Unix()
 				_ = m.store.UpsertSandbox(meta)
 				m.lastUsed = time.Now()
 				return meta, nil
-			}
-			if err := m.cli.ContainerStart(ctx, meta.ContainerID, container.StartOptions{}); err == nil {
+			} else if err := m.cli.ContainerStart(ctx, meta.ContainerID, container.StartOptions{}); err == nil {
 				meta.Status = "running"
 				meta.LastUsedAt = time.Now().Unix()
 				_ = m.store.UpsertSandbox(meta)
@@ -178,6 +259,18 @@ func (m *Manager) Ensure(ctx context.Context) (*db.SandboxMeta, error) {
 	return meta, nil
 }
 
+func (m *Manager) hasRuntimeMount(insp *container.InspectResponse) bool {
+	if insp == nil {
+		return false
+	}
+	for _, mount := range insp.Mounts {
+		if mount.Destination == runtimeContainerDir && mount.Source == m.runtimeRootDir() {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) createLocked(ctx context.Context) (string, error) {
 	mem, err := parseMemory(m.cfg.SandboxMemory)
 	if err != nil {
@@ -185,13 +278,31 @@ func (m *Manager) createLocked(ctx context.Context) (string, error) {
 	}
 	pids := m.cfg.SandboxPidsLimit
 	hostCfg := &container.HostConfig{
-		Binds:       []string{fmt.Sprintf("%s:/workspace", m.cfg.SandboxWorkspace)},
+		Binds: []string{
+			fmt.Sprintf("%s:/workspace", m.cfg.SandboxWorkspace),
+			fmt.Sprintf("%s:%s", m.runtimeRootDir(), runtimeContainerDir),
+		},
 		NetworkMode: container.NetworkMode(m.networkMode),
+		CapDrop: []string{
+			"ALL",
+		},
+		CapAdd: []string{
+			"CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP",
+			"SETFCAP", "NET_BIND_SERVICE", "SYS_CHROOT",
+		},
 		SecurityOpt: []string{"no-new-privileges"},
 		Resources: container.Resources{
-			Memory:    mem,
-			NanoCPUs:  int64(m.cfg.SandboxCPUs * 1e9),
-			PidsLimit: &pids,
+			Memory:     mem,
+			MemorySwap: mem,
+			NanoCPUs:   int64(m.cfg.SandboxCPUs * 1e9),
+			PidsLimit:  &pids,
+			Ulimits: []*container.Ulimit{
+				{Name: "nofile", Soft: 4096, Hard: 8192},
+			},
+		},
+		LogConfig: container.LogConfig{
+			Type:   "json-file",
+			Config: map[string]string{"max-size": "10m", "max-file": "3"},
 		},
 		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyDisabled},
 	}
@@ -285,11 +396,13 @@ func (m *Manager) Reset(ctx context.Context, wipe bool) error {
 		if err := wipeDir(m.cfg.SandboxWorkspace); err != nil {
 			return err
 		}
+		if err := m.wipeRuntime(); err != nil {
+			return err
+		}
 	}
-	if err := os.MkdirAll(m.cfg.SandboxWorkspace, 0o777); err != nil {
+	if err := ensureHostDir(m.cfg.SandboxWorkspace, "workspace"); err != nil {
 		return err
 	}
-	_ = os.Chmod(m.cfg.SandboxWorkspace, 0o777)
 
 	id, err := m.createLocked(ctx)
 	if err != nil {
@@ -310,15 +423,26 @@ func (m *Manager) SetNetwork(ctx context.Context, mode string) error {
 		return fmt.Errorf("unsupported network mode %q", mode)
 	}
 	m.mu.Lock()
+	previous := m.networkMode
 	m.networkMode = mode
 	m.mu.Unlock()
 	if err := m.store.SetSetting(networkSetting, mode); err != nil {
+		m.mu.Lock()
+		m.networkMode = previous
+		m.mu.Unlock()
 		return err
 	}
 	if m.cli == nil {
 		return nil
 	}
-	return m.Reset(ctx, false)
+	if err := m.Reset(ctx, false); err != nil {
+		_ = m.store.SetSetting(networkSetting, previous)
+		m.mu.Lock()
+		m.networkMode = previous
+		m.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 func wipeDir(dir string) error {
@@ -342,7 +466,7 @@ func parseMemory(s string) (int64, error) {
 	if s == "" {
 		return 512 << 20, nil
 	}
-	mult := int64(1)
+	mult := int64(1 << 20)
 	switch {
 	case strings.HasSuffix(s, "g"), strings.HasSuffix(s, "gb"):
 		mult = 1 << 30
@@ -404,6 +528,15 @@ func (m *Manager) reapIdle(ctx context.Context, timeout time.Duration) {
 		last = time.Unix(meta.LastUsedAt, 0)
 	}
 	if last.IsZero() || time.Since(last) < timeout {
+		return
+	}
+	m.mu.Lock()
+	active := m.active
+	m.mu.Unlock()
+	if active > 0 {
+		return
+	}
+	if running, err := m.store.CountRunningJobs(); err != nil || running > 0 {
 		return
 	}
 	stopCtx, cancel := context.WithTimeout(ctx, 20*time.Second)

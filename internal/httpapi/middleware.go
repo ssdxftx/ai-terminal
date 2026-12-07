@@ -32,7 +32,12 @@ func (s *Server) csrf(next http.Handler) http.Handler {
 			token = c.Value
 		}
 		if token == "" {
-			token = auth.MustRandomID(16)
+			generated, err := auth.RandomID(16)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "random generation failed")
+				return
+			}
+			token = generated
 			http.SetCookie(w, &http.Cookie{
 				Name:     csrfCookie,
 				Value:    token,
@@ -91,6 +96,13 @@ func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return h.Hijack()
 }
 
+func logPath(p string) string {
+	if strings.HasPrefix(p, "/preview-site/") {
+		return "/preview-site/<redacted>"
+	}
+	return p
+}
+
 func (s *Server) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -102,7 +114,7 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		}
 		slog.Info("http request",
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", logPath(r.URL.Path),
 			"status", status,
 			"bytes", rec.bytes,
 			"duration_ms", time.Since(start).Milliseconds(),

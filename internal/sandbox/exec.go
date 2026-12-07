@@ -61,6 +61,14 @@ func (m *Manager) Exec(ctx context.Context, command string, timeout time.Duratio
 	if timeout <= 0 {
 		timeout = m.cfg.ExecTimeout
 	}
+	timeout = clampExecTimeout(timeout)
+	release, err := m.execSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	m.beginActivity()
+	defer m.endActivity()
 	secs := int(timeout.Seconds())
 	if secs < 1 {
 		secs = 1

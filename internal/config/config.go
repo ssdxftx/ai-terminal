@@ -31,6 +31,7 @@ type Config struct {
 	SandboxPidsLimit   int64
 	SandboxIdleTimeout time.Duration
 	SandboxWorkspace   string
+	RuntimeDir         string
 	ExecTimeout        time.Duration
 	OutputLimit        int
 	MaxOutputBytes     int64
@@ -117,12 +118,38 @@ func Load() (*Config, error) {
 	}
 	dataDir = abs
 
+	workspace := env("AT_SANDBOX_WORKSPACE", filepath.Join(dataDir, "workspace"))
+	workspace, err = filepath.Abs(workspace)
+	if err != nil {
+		return nil, fmt.Errorf("resolve sandbox workspace: %w", err)
+	}
+	runtimeDir := env("AT_RUNTIME_DIR", filepath.Join(dataDir, "runtime"))
+	runtimeDir, err = filepath.Abs(runtimeDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve runtime dir: %w", err)
+	}
+	if err := validateHostDir("sandbox workspace", workspace); err != nil {
+		return nil, err
+	}
+	if err := validateHostDir("runtime dir", runtimeDir); err != nil {
+		return nil, err
+	}
+	if pathContains(workspace, runtimeDir) || pathContains(runtimeDir, workspace) {
+		return nil, fmt.Errorf("sandbox workspace and runtime dir must not contain each other")
+	}
+
+	publicURL := strings.TrimRight(env("AT_PUBLIC_URL", ""), "/")
+	secureCookies := envBool("AT_SECURE_COOKIES", true)
+	if _, set := os.LookupEnv("AT_SECURE_COOKIES"); !set && strings.HasPrefix(strings.ToLower(publicURL), "https://") {
+		secureCookies = true
+	}
+
 	cfg := &Config{
 		ListenAddr: env("AT_LISTEN_ADDR", ":8080"),
 		DataDir:    dataDir,
 		DBPath:     env("AT_DB_PATH", filepath.Join(dataDir, "ai-terminal.db")),
 
-		SecureCookies: envBool("AT_SECURE_COOKIES", false),
+		SecureCookies: secureCookies,
 		SessionTTL:    envDuration("AT_SESSION_TTL", 7*24*time.Hour),
 		AllowRegister: envBool("AT_ALLOW_REGISTER", true),
 
@@ -136,11 +163,12 @@ func Load() (*Config, error) {
 		SandboxCPUs:        envFloat("AT_SANDBOX_CPUS", 1.0),
 		SandboxPidsLimit:   envInt64("AT_SANDBOX_PIDS", 256),
 		SandboxIdleTimeout: envDuration("AT_SANDBOX_IDLE", 30*time.Minute),
-		SandboxWorkspace:   env("AT_SANDBOX_WORKSPACE", filepath.Join(dataDir, "workspace")),
+		SandboxWorkspace:   workspace,
+		RuntimeDir:         runtimeDir,
 		ExecTimeout:        envDuration("AT_EXEC_TIMEOUT", 120*time.Second),
 		OutputLimit:        envInt("AT_OUTPUT_LIMIT", 100000),
 		MaxOutputBytes:     envInt64("AT_MAX_OUTPUT_BYTES", 4<<20),
-		PublicBaseURL:      strings.TrimRight(env("AT_PUBLIC_URL", ""), "/"),
+		PublicBaseURL:      publicURL,
 	}
 
 	if cfg.OutputLimit <= 0 {
@@ -164,12 +192,36 @@ func Load() (*Config, error) {
 	return cfg, nil
 }
 
-// EnsureDirs creates the data, database and workspace directories.
+// EnsureDirs creates the data, database, workspace and runtime directories.
 func (c *Config) EnsureDirs() error {
-	for _, dir := range []string{c.DataDir, filepath.Dir(c.DBPath), c.SandboxWorkspace} {
+	for _, dir := range []string{c.DataDir, filepath.Dir(c.DBPath), c.SandboxWorkspace, c.RuntimeDir} {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return fmt.Errorf("create dir %s: %w", dir, err)
 		}
 	}
 	return nil
+}
+
+func validateHostDir(label, dir string) error {
+	clean := filepath.Clean(dir)
+	if clean == string(filepath.Separator) {
+		return fmt.Errorf("%s must not be the filesystem root", label)
+	}
+	for _, forbidden := range []string{"/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/home", "/var/run", "/run", "/usr", "/bin", "/sbin", "/lib", "/lib64"} {
+		if clean == forbidden || pathContains(forbidden, clean) {
+			return fmt.Errorf("%s must not be inside %s", label, forbidden)
+		}
+	}
+	return nil
+}
+
+func pathContains(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
 }

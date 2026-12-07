@@ -44,10 +44,18 @@ func (m *Manager) AccessPolicy() (bool, time.Duration, error) {
 	return enabled, maxTTL, nil
 }
 
-// SetAccessPolicy persists the administrator's temporary-access policy.
-func (m *Manager) SetAccessPolicy(enabled bool, maxTTL time.Duration) error {
+// ValidateAccessPolicy checks an access policy without persisting it.
+func (m *Manager) ValidateAccessPolicy(maxTTL time.Duration) error {
 	if maxTTL < minAccessTTL || maxTTL > maxAccessTTL {
 		return fmt.Errorf("max_ttl must be between %s and %s", minAccessTTL, maxAccessTTL)
+	}
+	return nil
+}
+
+// SetAccessPolicy persists the administrator's temporary-access policy.
+func (m *Manager) SetAccessPolicy(enabled bool, maxTTL time.Duration) error {
+	if err := m.ValidateAccessPolicy(maxTTL); err != nil {
+		return err
 	}
 	v := "false"
 	if enabled {

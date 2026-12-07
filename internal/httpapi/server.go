@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ssdxftx/ai-terminal/internal/auth"
@@ -34,24 +35,33 @@ type Server struct {
 	mcp          *mcp.Server
 	mux          *http.ServeMux
 	loginLimiter *loginLimiter
+
+	registerMu      sync.Mutex
+	adminMu         sync.Mutex
+	registerLimiter *loginLimiter
+	uploadSem       chan struct{}
 }
 
 // New builds the HTTP server.
 func New(cfg *config.Config, store *db.Store, mgr *sandbox.Manager, mcpSrv *mcp.Server) *Server {
 	s := &Server{
-		cfg:          cfg,
-		store:        store,
-		mgr:          mgr,
-		mcp:          mcpSrv,
-		mux:          http.NewServeMux(),
-		loginLimiter: newLoginLimiter(cfg.LoginMaxAttempts, cfg.LoginWindow, cfg.LoginBlock),
+		cfg:             cfg,
+		store:           store,
+		mgr:             mgr,
+		mcp:             mcpSrv,
+		mux:             http.NewServeMux(),
+		loginLimiter:    newLoginLimiter(cfg.LoginMaxAttempts, cfg.LoginWindow, cfg.LoginBlock),
+		registerLimiter: newLoginLimiter(30, cfg.LoginWindow, cfg.LoginBlock),
+		uploadSem:       make(chan struct{}, 4),
 	}
 	s.routes()
 	return s
 }
 
 // Handler returns the root handler.
-func (s *Server) Handler() http.Handler { return s.logRequests(s.csrf(s.mux)) }
+func (s *Server) Handler() http.Handler {
+	return s.securityHeaders(s.logRequests(s.csrf(s.mux)))
+}
 
 // RunMaintenance periodically purges stale login-limiter entries.
 func (s *Server) RunMaintenance(ctx context.Context) {
@@ -127,6 +137,33 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /", http.HandlerFunc(s.serveStatic))
 }
 
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		if s.cfg.SecureCookies {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		if needsDeadline(r.URL.Path) {
+			rc := http.NewResponseController(w)
+			_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+			_ = rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func needsDeadline(path string) bool {
+	switch {
+	case strings.HasPrefix(path, "/sse"), strings.HasPrefix(path, "/mcp"),
+		strings.HasPrefix(path, "/transfer/"), strings.HasPrefix(path, "/preview-site/"):
+		return false
+	}
+	return true
+}
+
 func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/")
 	if path == "" {
@@ -136,7 +173,7 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if strings.HasPrefix(path, "api/") || strings.HasPrefix(path, "transfer/") ||
+	if path == "api" || strings.HasPrefix(path, "api/") || path == "transfer" || strings.HasPrefix(path, "transfer/") ||
 		strings.HasPrefix(path, "mcp") || path == "sse" || strings.HasPrefix(path, "sse/") ||
 		strings.HasPrefix(path, "message") {
 		http.NotFound(w, r)
@@ -258,6 +295,7 @@ func (s *Server) handleMCPOptions(w http.ResponseWriter, r *http.Request) {
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }

@@ -27,7 +27,8 @@ ai-terminal（Go 单二进制）
              │  docker exec / 文件 / 后台任务 / 指标
              ▼
      ai-terminal-sandbox 容器
-             └─ /workspace（bind mount，唯一持久化区域）
+             ├─ /workspace（bind mount，共享工作区）
+             └─ /run/ai-terminal（私有运行时目录：任务、会话、归档、临时文件）
 ```
 
 控制进程通过 Docker socket 管理沙箱；AI 只能调用受控 MCP 工具，不会直接接触 Docker API。
@@ -77,7 +78,7 @@ docker run -d --name ai-terminal \
   ghcr.io/ssdxftx/ai-terminal:latest
 ```
 
-打开 `http://localhost:8080`，注册的第一个账号即为管理员。
+打开 `http://localhost:8080`，注册的第一个账号即为管理员。通过非 localhost 的明文 HTTP 访问时，需要额外加 `-e AT_SECURE_COOKIES=false`，仅限受信任的本地网络。
 
 ### 从源码构建
 
@@ -127,16 +128,17 @@ bash deploy/install.sh up
 | `AT_LISTEN_ADDR` | `:8080` | HTTP 监听地址 |
 | `AT_DATA_DIR` | `./data` | 数据目录 |
 | `AT_DB_PATH` | `<data>/ai-terminal.db` | SQLite 路径 |
-| `AT_SECURE_COOKIES` | `false` | HTTPS 下设为 `true` |
+| `AT_SECURE_COOKIES` | `true` | 生产默认开启；仅在本地 HTTP 调试时显式设为 `false` |
 | `AT_SESSION_TTL` | `168h` | 面板会话有效期 |
 | `AT_ALLOW_REGISTER` | `true` | 是否允许注册（首个用户始终可注册） |
 | `AT_SANDBOX_IMAGE` | `ai-terminal-sandbox:alpine` | 沙箱镜像；使用 GHCR 时改为预构建镜像 |
 | `AT_SANDBOX_NETWORK` | `bridge` | 初始网络模式，`bridge` 或 `none` |
-| `AT_SANDBOX_MEMORY` | `512m` | 沙箱内存上限 |
+| `AT_SANDBOX_MEMORY` | `512m` | 沙箱内存上限；无单位时按 MiB 解释 |
 | `AT_SANDBOX_CPUS` | `1.0` | 沙箱 CPU 核数 |
 | `AT_SANDBOX_PIDS` | `256` | 沙箱 PID 上限 |
 | `AT_SANDBOX_IDLE` | `30m` | 空闲后自动停止沙箱 |
-| `AT_SANDBOX_WORKSPACE` | `<data>/workspace` | 工作区（唯一持久化目录） |
+| `AT_SANDBOX_WORKSPACE` | `<data>/workspace` | 共享工作区，不能是 `/` 或系统目录 |
+| `AT_RUNTIME_DIR` | `<data>/runtime` | 私有运行时目录，保存任务、会话、归档和临时文件 |
 | `AT_EXEC_TIMEOUT` | `120s` | 单条命令默认超时 |
 | `AT_OUTPUT_LIMIT` | `100000` | 返回给 AI 的输出字节上限 |
 | `AT_MAX_OUTPUT_BYTES` | `4194304` | 单次执行收集的输出上限 |
@@ -249,7 +251,7 @@ curl -s https://mcp.example.com/mcp/rpc \
 
 ### 静态预览
 
-`preview_url` 预览单个文件；`preview_site` 把目录作为静态站点挂在当前域名的 `/preview-site/<token>/` 下，自动补 `index.html`，支持相对路径的 CSS、JS、图片，适合 Vite、React、Vue 等静态构建产物。HTML 响应带 `Content-Security-Policy: sandbox`，运行在不透明源，不会接触面板会话。
+`preview_url` 预览单个文件；`preview_site` 把目录作为静态站点挂在当前域名的 `/preview-site/<token>/` 下，自动补 `index.html`，支持相对路径的 CSS、JS、图片，适合 Vite、React、Vue 等静态构建产物。HTML 响应带 `Content-Security-Policy: sandbox`，运行在不透明源，不会接触面板会话。SVG 一律以附件下载，避免同源脚本执行。
 
 本项目不做端口反向代理或动态服务穿透。需要动态 Web/API 预览时，请把服务放在本项目之外运行。
 
@@ -267,7 +269,7 @@ curl -s https://mcp.example.com/mcp/rpc \
 2. 每次调用更新最后使用时间。
 3. 空闲超过 `AT_SANDBOX_IDLE` 自动停止，下次调用自动启动。
 4. 面板“重置”或 `container_reset` 执行 `stop + remove + create + start`，可选清空工作区。
-5. 命令在 `/workspace` 执行；后台任务日志保存在 `/workspace/.jobs`。
+5. 命令在 `/workspace` 执行；任务脚本、日志、会话与归档保存在工作区之外的私有运行时目录，并通过独立 bind mount 暴露为 `/run/ai-terminal`。
 
 默认资源上限：512 MiB 内存、1 CPU、256 PIDs。参考占用（空闲、单实例）：
 
@@ -282,18 +284,26 @@ curl -s https://mcp.example.com/mcp/rpc \
 
 ## 安全模型
 
-- 隔离边界是 Docker 容器：无特权、`no-new-privileges`、资源限额、无宿主敏感目录挂载
-- 唯一持久化区域是工作区目录，容器根文件系统随删除重建而还原
+- 隔离边界是 Docker 容器：`no-new-privileges`、capability 白名单、内存/CPU/PID/nofile 限额、容器日志轮转、无宿主敏感目录挂载
+- 持久化区域是工作区与私有运行时目录；容器根文件系统随删除重建而还原
 - 控制进程持有 Docker socket，AI 只能通过受控工具间接操作
+- 控制进程使用 `os.Root` 约束所有工作区和运行时文件操作；绝对符号链接、越界相对链接和 `..` 逃逸都会被拒绝，运行时目录不位于工作区内
 - 面板密码使用 bcrypt；会话与 MCP 密钥只存哈希
-- 登录失败按 IP + 用户名限流并临时锁定；面板写操作使用 CSRF 双重提交校验
+- 登录失败按 IP 与 IP + 用户名双重限流并临时锁定；注册接口也有限流；面板写操作使用 CSRF 双重提交校验
 - 支持自助修改密码、管理员重置密码、登出所有设备
-- 请求日志记录方法、路径、状态、耗时与来源 IP，不记录查询串
-- 文件工具拒绝 `..` 与符号链接逃逸
-- 签名 URL 带过期时间与 HMAC 校验
-- 关键操作写入审计日志
+- 请求日志记录方法、路径、状态、耗时与来源 IP，不记录查询串；预览站点 token 在日志中脱敏
+- 文件工具拒绝 `..` 与符号链接逃逸；单次读取和编辑默认上限 8 MiB，上传上限 200 MiB 且流式写盘
+- 后台任务记录所属用户和密钥，普通用户只能查看、终止自己的任务
+- `container_reset` 仅管理员可调用；普通用户创建密钥时不能授予该权限；空权限表示无权限
+- SVG 预览强制下载并附加 CSP；HTML 预览运行在 sandbox 不透明源
+- 签名 URL 带过期时间与 HMAC 校验；优先使用 `AT_PUBLIC_URL` 生成外部链接
+- 关键操作写入审计日志，审计记录保留 30 天
 
-容器内默认以 root 运行，以便 AI 执行 `apk` / `apt` 安装软件；隔离依赖容器边界。
+容器内默认以 root 运行，以便 AI 执行 `apk` / `apt` 安装软件；隔离依赖容器边界。控制进程仍以 root 持有 Docker socket，务必只把服务暴露给可信用户，并优先通过 HTTPS 反向代理部署；生产环境建议在 Docker socket 前增加只开放必要 API 的代理。
+
+当前采用单沙箱共享模型：所有用户和密钥共享同一个 `/workspace`，彼此可以看到和修改工作区文件；任务所有权只限制任务列表、任务状态和终止操作。需要用户间强制文件隔离时，应为每个用户部署独立实例。
+
+HTTPS 部署时设置 `AT_PUBLIC_URL=https://...`（会自动启用 Secure cookie），或显式设置 `AT_SECURE_COOKIES=true`。仅本地 HTTP 调试时才应保持 `false`。
 
 ## 开发
 

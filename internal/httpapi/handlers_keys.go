@@ -68,8 +68,9 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		name = "default"
 	}
 	mask := perm.MaskFromKeys(body.Permissions)
-	if len(body.Permissions) == 0 {
-		mask = perm.All
+	if user.Role != "admin" && perm.Has(mask, perm.ContainerReset) {
+		writeErr(w, http.StatusForbidden, "container_reset is restricted to administrators")
+		return
 	}
 	plain, prefix, hash, err := auth.NewAPIKey()
 	if err != nil {
@@ -122,7 +123,12 @@ func (s *Server) handleUpdateKey(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.Permissions != nil {
-		key.Permissions = perm.MaskFromKeys(*body.Permissions)
+		mask := perm.MaskFromKeys(*body.Permissions)
+		if user.Role != "admin" && perm.Has(mask, perm.ContainerReset) {
+			writeErr(w, http.StatusForbidden, "container_reset is restricted to administrators")
+			return
+		}
+		key.Permissions = mask
 		if err := s.store.UpdateKeyPermissions(id, key.Permissions); err != nil {
 			writeErr(w, http.StatusInternalServerError, "database error")
 			return

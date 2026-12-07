@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -36,16 +34,15 @@ func (m *Manager) RunCode(ctx context.Context, language, code string, timeout ti
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(m.cfg.SandboxWorkspace, ".tmp")
-	if err := os.MkdirAll(dir, 0o777); err != nil {
+	if err := m.ensureRuntimeDirs(); err != nil {
 		return nil, err
 	}
-	hostPath := filepath.Join(dir, "run-"+id+ext)
-	if err := os.WriteFile(hostPath, []byte(code), 0o644); err != nil {
+	name := "tmp/run-" + id + ext
+	if err := m.writeRuntime(name, []byte(code), 0o644); err != nil {
 		return nil, err
 	}
-	defer os.Remove(hostPath)
-	containerPath := "/workspace/.tmp/" + filepath.Base(hostPath)
+	defer func() { _ = m.removeRuntime(name) }()
+	containerPath := runtimeContainerDir + "/" + name
 	res, err := m.Exec(ctx, fmt.Sprintf("%s %s", runner, shellQuote(containerPath)), timeout)
 	if err != nil {
 		return nil, err

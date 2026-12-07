@@ -337,7 +337,11 @@ function closeModal(back) {
   if (!back || back.dataset.closing) return;
   back.dataset.closing = "1";
   back.classList.remove("show");
+  if (back._onKey) document.removeEventListener("keydown", back._onKey);
+  const onClose = back._onClose;
+  back._onClose = null;
   setTimeout(() => back.remove(), 220);
+  if (typeof onClose === "function") onClose();
 }
 
 function modal(title, bodyHTML, actions) {
@@ -361,12 +365,17 @@ function modal(title, bodyHTML, actions) {
   back.addEventListener("click", (e) => {
     if (e.target === back) closeModal(back);
   });
+  const onKey = (e) => {
+    if (e.key === "Escape") closeModal(back);
+  };
+  back._onKey = onKey;
+  document.addEventListener("keydown", onKey);
   return back;
 }
 
 function confirmDialog(title, text, danger) {
   return new Promise((resolve) => {
-    modal(title, `<p>${esc(text)}</p>`, [
+    const back = modal(title, `<p>${esc(text)}</p>`, [
       { label: "取消", onClick: () => resolve(false) },
       {
         label: "确认",
@@ -374,6 +383,7 @@ function confirmDialog(title, text, danger) {
         onClick: () => resolve(true),
       },
     ]);
+    back._onClose = () => resolve(false);
   });
 }
 

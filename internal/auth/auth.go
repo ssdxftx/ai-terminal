@@ -6,7 +6,6 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"strings"
 	"unicode"
 
@@ -17,11 +16,13 @@ const (
 	MinUsernameLen = 3
 	MaxUsernameLen = 32
 	MinPasswordLen = 8
+	MaxPasswordLen = 72
 )
 
 var (
 	ErrUsernameInvalid = errors.New("username must be 3-32 characters, letters, digits, dot, dash or underscore")
 	ErrPasswordWeak    = errors.New("password must be at least 8 characters")
+	ErrPasswordTooLong = errors.New("password must not exceed 72 bytes")
 )
 
 // ValidateUsername checks username format.
@@ -43,6 +44,9 @@ func ValidateUsername(name string) error {
 func ValidatePassword(pw string) error {
 	if len(pw) < MinPasswordLen {
 		return ErrPasswordWeak
+	}
+	if len(pw) > MaxPasswordLen {
+		return ErrPasswordTooLong
 	}
 	return nil
 }
@@ -97,9 +101,11 @@ func NewAPIKey() (plain, prefix, hash string, err error) {
 	return plain, prefix, HashToken(plain), nil
 }
 
-// ConstantTimeEqual compares two strings without leaking timing.
+// ConstantTimeEqual compares two strings without leaking length or timing.
 func ConstantTimeEqual(a, b string) bool {
-	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+	ah := sha256.Sum256([]byte(a))
+	bh := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ah[:], bh[:]) == 1
 }
 
 // BearerToken extracts a bearer token from an Authorization header.
@@ -122,13 +128,4 @@ func RandomID(n int) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
-}
-
-// MustRandomID is RandomID that panics on failure; for non-critical ids.
-func MustRandomID(n int) string {
-	id, err := RandomID(n)
-	if err != nil {
-		panic(fmt.Sprintf("random id: %v", err))
-	}
-	return id
 }

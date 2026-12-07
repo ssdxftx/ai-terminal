@@ -20,6 +20,10 @@ docker build -f "${ROOT}/images/debian.Dockerfile" -t ai-terminal-sandbox:debian
 mkdir -p "${DATA_HOST}"
 
 if [ "${1:-}" = "up" ]; then
+  if ! docker compose version >/dev/null 2>&1; then
+    echo "docker compose v2 is required (docker compose version failed)" >&2
+    exit 1
+  fi
   echo "Starting ai-terminal with docker compose..."
   cd "${ROOT}/deploy"
   AT_DATA_HOST="${DATA_HOST}" docker compose up -d --build

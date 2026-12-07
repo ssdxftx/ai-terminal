@@ -124,7 +124,7 @@ func TestSettings(t *testing.T) {
 
 func TestJobsAndAudit(t *testing.T) {
 	s := openTest(t)
-	if err := s.CreateJob("job1", "default", "echo hi", 100); err != nil {
+	if err := s.CreateJob("job1", "default", "echo hi", 100, JobOwner{}); err != nil {
 		t.Fatalf("create job: %v", err)
 	}
 	j, err := s.GetJob("job1")

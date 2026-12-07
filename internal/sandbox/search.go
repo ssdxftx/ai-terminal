@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -38,11 +39,16 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 	if err != nil {
 		return nil, false, fmt.Errorf("invalid pattern: %w", err)
 	}
-	root, err := m.Resolve(rel)
+	name, err := normalizeRel(rel)
 	if err != nil {
 		return nil, false, err
 	}
-	info, err := os.Stat(root)
+	root, err := m.openWorkspaceRoot()
+	if err != nil {
+		return nil, false, err
+	}
+	defer root.Close()
+	info, err := root.Stat(name)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, ErrNotExist
@@ -54,26 +60,24 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 	}
 	var hits []SearchHit
 	truncated := false
-	searchFile := func(path string) (bool, error) {
-		st, err := os.Stat(path)
+	searchFile := func(p string) (bool, error) {
+		st, err := root.Stat(filepath.FromSlash(p))
 		if err != nil || st.Size() > maxSearchFileBytes {
 			return true, nil
 		}
-		head, err := os.Open(path)
-		if err != nil {
-			return true, nil
-		}
-		buf := make([]byte, 8192)
-		n, _ := head.Read(buf)
-		_ = head.Close()
-		if bytes.Contains(buf[:n], []byte{0}) {
-			return true, nil
-		}
-		f, err := os.Open(path)
+		f, err := root.Open(filepath.FromSlash(p))
 		if err != nil {
 			return true, nil
 		}
 		defer f.Close()
+		head := make([]byte, 8192)
+		n, _ := f.Read(head)
+		if bytes.Contains(head[:n], []byte{0}) {
+			return true, nil
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return true, nil
+		}
 		scanner := bufio.NewScanner(f)
 		scanner.Buffer(make([]byte, 64*1024), maxSearchLineBytes)
 		lineNo := 0
@@ -81,7 +85,7 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 			lineNo++
 			line := scanner.Text()
 			if re.MatchString(line) {
-				hits = append(hits, SearchHit{Path: m.relOf(path), Line: lineNo, Text: line})
+				hits = append(hits, SearchHit{Path: displayPath(p), Line: lineNo, Text: line})
 				if len(hits) >= max {
 					truncated = true
 					return false, nil
@@ -91,26 +95,26 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 		return true, nil
 	}
 	if !info.IsDir() {
-		if _, err := searchFile(root); err != nil {
+		if _, err := searchFile(name); err != nil {
 			return nil, false, err
 		}
 		return hits, truncated, nil
 	}
-	err = filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
+	err = fs.WalkDir(root.FS(), name, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if d.IsDir() {
 			switch d.Name() {
 			case ".git", "node_modules", ".sessions", ".transfers":
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
-		if d.Type()&os.ModeSymlink != 0 {
+		if d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
 		if glob != "" {
@@ -118,7 +122,7 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 				return nil
 			}
 		}
-		cont, _ := searchFile(path)
+		cont, _ := searchFile(p)
 		if !cont {
 			return io.EOF
 		}
@@ -128,4 +132,12 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 		return nil, false, err
 	}
 	return hits, truncated, nil
+}
+
+func displayPath(p string) string {
+	p = filepath.ToSlash(p)
+	if p == "." || p == "" {
+		return "/"
+	}
+	return "/" + strings.TrimPrefix(p, "/")
 }

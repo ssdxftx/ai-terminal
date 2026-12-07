@@ -4,13 +4,17 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/ssdxftx/ai-terminal/internal/sandbox"
 )
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	user := userFrom(r)
+	access := sandbox.JobAccess{UserID: user.ID, Admin: user.Role == "admin"}
 	st := s.mgr.Status(ctx)
-	jobs, _ := s.mgr.ListJobs(ctx, 10)
-	keys, _ := s.store.ListKeysByUser(userFrom(r).ID)
+	jobs, _ := s.mgr.ListJobsFor(ctx, access, 10)
+	keys, _ := s.store.ListKeysByUser(user.ID)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sandbox":      st,
@@ -76,7 +80,9 @@ func (s *Server) handleJobsCleanup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
-	jobs, err := s.mgr.ListJobs(r.Context(), 50)
+	user := userFrom(r)
+	access := sandbox.JobAccess{UserID: user.ID, Admin: user.Role == "admin"}
+	jobs, err := s.mgr.ListJobsFor(r.Context(), access, 50)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

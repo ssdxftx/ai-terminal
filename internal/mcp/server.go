@@ -3,7 +3,9 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -17,6 +19,7 @@ import (
 type keyCtxKey struct{}
 type hostCtxKey struct{}
 type schemeCtxKey struct{}
+type ipCtxKey struct{}
 
 // WithKey stores the authenticated MCP key in a context.
 func WithKey(ctx context.Context, key *db.MCPKey) context.Context {
@@ -48,7 +51,7 @@ func New(mgr *sandbox.Manager, store *db.Store, publicBaseURL string) *Server {
 		mcpgo.WithToolCapabilities(false),
 		mcpgo.WithRecovery(),
 		mcpgo.WithInstructions("Terminal sandbox for AI. Commands run inside an isolated Docker container; files live under /workspace."),
-		mcpgo.WithToolFilter(toolFilter),
+		mcpgo.WithToolFilter(s.toolFilter),
 	)
 	s.registerTools()
 	s.http = mcpgo.NewStreamableHTTPServer(s.core,
@@ -84,19 +87,50 @@ func New(mgr *sandbox.Manager, store *db.Store, publicBaseURL string) *Server {
 func (s *Server) injectRequest(ctx context.Context, r *http.Request) context.Context {
 	ctx = WithKey(ctx, KeyFromContext(r.Context()))
 	host := r.Host
-	if xf := r.Header.Get("X-Forwarded-Host"); xf != "" {
-		host = xf
-	}
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	if xp := r.Header.Get("X-Forwarded-Proto"); xp != "" {
-		scheme = xp
+	if trustedPeer(r.RemoteAddr) {
+		if xf := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xf != "" {
+			host = xf
+		}
+		if xp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xp == "http" || xp == "https" {
+			scheme = xp
+		}
 	}
 	ctx = context.WithValue(ctx, hostCtxKey{}, host)
 	ctx = context.WithValue(ctx, schemeCtxKey{}, scheme)
+	ctx = context.WithValue(ctx, ipCtxKey{}, requestIP(r))
 	return ctx
+}
+
+func trustedPeer(remote string) bool {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		host = remote
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
+}
+
+func requestIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if trustedPeer(r.RemoteAddr) {
+		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
+			first := strings.TrimSpace(strings.Split(fwd, ",")[0])
+			if net.ParseIP(first) != nil {
+				return first
+			}
+		}
+		if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" && net.ParseIP(real) != nil {
+			return real
+		}
+	}
+	return host
 }
 
 // Handler returns the compatibility dispatcher for the /mcp endpoint. It
@@ -119,15 +153,19 @@ func (s *Server) SSEHandler() http.Handler { return s.sse.SSEHandler() }
 func (s *Server) MessageHandler() http.Handler { return normalizeLegacySession(s.sse.MessageHandler()) }
 
 // toolFilter hides tools the current key is not allowed to use.
-func toolFilter(ctx context.Context, tools []mcp.Tool) []mcp.Tool {
+func (s *Server) toolFilter(ctx context.Context, tools []mcp.Tool) []mcp.Tool {
 	key := KeyFromContext(ctx)
 	if key == nil || !key.Enabled {
 		return nil
 	}
+	admin := s.keyIsAdmin(key)
 	out := make([]mcp.Tool, 0, len(tools))
 	for _, t := range tools {
 		bit, ok := perm.BitForTool(t.Name)
 		if !ok {
+			continue
+		}
+		if t.Name == "container_reset" && !admin {
 			continue
 		}
 		if perm.Has(key.Permissions, bit) {
@@ -137,6 +175,23 @@ func toolFilter(ctx context.Context, tools []mcp.Tool) []mcp.Tool {
 	return out
 }
 
+func (s *Server) keyIsAdmin(key *db.MCPKey) bool {
+	if key == nil {
+		return false
+	}
+	user, err := s.store.GetUserByID(key.UserID)
+	return err == nil && user.Role == "admin"
+}
+
+func (s *Server) jobAccess(ctx context.Context) sandbox.JobAccess {
+	key := KeyFromContext(ctx)
+	if key == nil {
+		return sandbox.JobAccess{}
+	}
+	keyID := key.ID
+	return sandbox.JobAccess{UserID: key.UserID, KeyID: &keyID, Admin: s.keyIsAdmin(key)}
+}
+
 func (s *Server) wrap(name string, fn mcpgo.ToolHandlerFunc) mcpgo.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		key := KeyFromContext(ctx)
@@ -144,7 +199,8 @@ func (s *Server) wrap(name string, fn mcpgo.ToolHandlerFunc) mcpgo.ToolHandlerFu
 			return mcp.NewToolResultError("missing or invalid API key"), nil
 		}
 		_ = s.store.TouchKeyUsed(key.ID)
-		_ = s.store.AddAudit(nil, &key.ID, "mcp."+name, auditSummary(req), req.Header.Get("X-Forwarded-For"))
+		ip, _ := ctx.Value(ipCtxKey{}).(string)
+		_ = s.store.AddAudit(nil, &key.ID, "mcp."+name, auditSummary(req), ip)
 		return fn(ctx, req)
 	}
 }

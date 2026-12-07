@@ -60,9 +60,11 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           api.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       0,
-		WriteTimeout:      0,
-		IdleTimeout:       120 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+		// SSE and MCP streams need an unbounded write timeout; regular API and
+		// static requests get per-response write deadlines in the middleware.
+		WriteTimeout: 0,
+		IdleTimeout:  120 * time.Second,
 	}
 
 	go func() {
@@ -92,6 +94,9 @@ func cleanupSessions(ctx context.Context, store *db.Store, logger *slog.Logger) 
 		case <-ticker.C:
 			if err := store.CleanupExpiredSessions(); err != nil {
 				logger.Warn("cleanup sessions", "err", err)
+			}
+			if _, err := store.DeleteAuditBefore(time.Now().Add(-30 * 24 * time.Hour).Unix()); err != nil {
+				logger.Warn("cleanup audit logs", "err", err)
 			}
 		}
 	}

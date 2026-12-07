@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -128,7 +126,7 @@ func (s *Server) registerTools() {
 	), s.wrap("container_metrics", s.handleContainerMetrics))
 
 	s.core.AddTool(mcp.NewTool("container_reset",
-		mcp.WithDescription("Recreate the sandbox container, restoring a clean state. Optionally wipe the workspace."),
+		mcp.WithDescription("Recreate the sandbox container, restoring a clean state. Administrators only."),
 		mcp.WithBoolean("wipe_workspace", mcp.Description("Also delete all workspace files.")),
 	), s.wrap("container_reset", s.handleContainerReset))
 }
@@ -138,10 +136,7 @@ func (s *Server) handleExec(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 	if err != nil {
 		return mcp.NewToolResultError("command is required"), nil
 	}
-	timeout := time.Duration(0)
-	if secs := req.GetFloat("timeout_seconds", 0); secs > 0 {
-		timeout = time.Duration(secs * float64(time.Second))
-	}
+	timeout := toolTimeout(req)
 	var res *sandbox.ExecResult
 	if sessionID := strings.TrimSpace(req.GetString("session_id", "")); sessionID != "" {
 		res, err = s.mgr.ExecSession(ctx, command, sessionID, timeout)
@@ -163,10 +158,7 @@ func (s *Server) handleRunCode(ctx context.Context, req mcp.CallToolRequest) (*m
 	if err != nil {
 		return mcp.NewToolResultError("code is required"), nil
 	}
-	timeout := time.Duration(0)
-	if secs := req.GetFloat("timeout_seconds", 0); secs > 0 {
-		timeout = time.Duration(secs * float64(time.Second))
-	}
+	timeout := toolTimeout(req)
 	res, err := s.mgr.RunCode(ctx, language, code, timeout)
 	if err != nil {
 		return mcp.NewToolResultErrorFromErr("run_code failed", err), nil
@@ -212,7 +204,7 @@ func (s *Server) handleExecBackground(ctx context.Context, req mcp.CallToolReque
 	if err != nil {
 		return mcp.NewToolResultError("command is required"), nil
 	}
-	id, err := s.mgr.StartBackground(ctx, command)
+	id, err := s.mgr.StartBackground(ctx, command, s.jobAccess(ctx))
 	if err != nil {
 		return mcp.NewToolResultErrorFromErr("failed to start job", err), nil
 	}
@@ -224,7 +216,7 @@ func (s *Server) handleJobStatus(ctx context.Context, req mcp.CallToolRequest) (
 	if err != nil {
 		return mcp.NewToolResultError("job_id is required"), nil
 	}
-	v, err := s.mgr.JobStatus(ctx, id)
+	v, err := s.mgr.JobStatusFor(ctx, id, s.jobAccess(ctx))
 	if err != nil {
 		return mcp.NewToolResultErrorFromErr("job not found", err), nil
 	}
@@ -246,7 +238,7 @@ func (s *Server) handleJobKill(ctx context.Context, req mcp.CallToolRequest) (*m
 	if err != nil {
 		return mcp.NewToolResultError("job_id is required"), nil
 	}
-	if err := s.mgr.JobKill(ctx, id); err != nil {
+	if err := s.mgr.JobKillFor(ctx, id, s.jobAccess(ctx)); err != nil {
 		return mcp.NewToolResultErrorFromErr("failed to kill job", err), nil
 	}
 	return mcp.NewToolResultText("job terminated: " + id), nil
@@ -395,7 +387,7 @@ func (s *Server) handleUploadURL(ctx context.Context, req mcp.CallToolRequest) (
 	q.Set("sig", sig)
 	link := "/transfer/upload?" + q.Encode()
 	return mcp.NewToolResultText(fmt.Sprintf("Upload with: PUT %s\nMethod: PUT\nContent-Type: application/octet-stream\nExpires at: %s",
-		absoluteURL(ctx, req, link), time.Unix(exp, 0).UTC().Format(time.RFC3339))), nil
+		s.absoluteURL(ctx, req, link), time.Unix(exp, 0).UTC().Format(time.RFC3339))), nil
 }
 
 func (s *Server) handleDownloadURL(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -407,7 +399,7 @@ func (s *Server) handleDownloadURL(ctx context.Context, req mcp.CallToolRequest)
 	if err != nil {
 		return mcp.NewToolResultErrorFromErr("temporary access unavailable", err), nil
 	}
-	downloadPath, archived, err := s.mgr.PrepareDownload(path)
+	downloadPath, archived, err := s.mgr.PrepareDownload(ctx, path)
 	if err != nil {
 		return mcp.NewToolResultErrorFromErr("prepare download failed", err), nil
 	}
@@ -421,7 +413,7 @@ func (s *Server) handleDownloadURL(ctx context.Context, req mcp.CallToolRequest)
 	q.Set("sig", sig)
 	link := "/transfer/download?" + q.Encode()
 	var b strings.Builder
-	fmt.Fprintf(&b, "Download with: GET %s\n", absoluteURL(ctx, req, link))
+	fmt.Fprintf(&b, "Download with: GET %s\n", s.absoluteURL(ctx, req, link))
 	if archived {
 		fmt.Fprintf(&b, "Source: %s\nFormat: tar.gz (directory archived)\n", path)
 	}
@@ -448,7 +440,7 @@ func (s *Server) handlePreviewURL(ctx context.Context, req mcp.CallToolRequest) 
 	q.Set("sig", sig)
 	link := "/transfer/preview?" + q.Encode()
 	return mcp.NewToolResultText(fmt.Sprintf("Preview with: GET %s\nExpires at: %s\nNote: HTML runs in a sandboxed opaque origin; use download_url for directories and artifacts.",
-		absoluteURL(ctx, req, link), time.Unix(exp, 0).UTC().Format(time.RFC3339))), nil
+		s.absoluteURL(ctx, req, link), time.Unix(exp, 0).UTC().Format(time.RFC3339))), nil
 }
 
 func (s *Server) handlePreviewSiteURL(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -456,12 +448,8 @@ func (s *Server) handlePreviewSiteURL(ctx context.Context, req mcp.CallToolReque
 	if err != nil {
 		return mcp.NewToolResultError("path is required"), nil
 	}
-	abs, err := s.mgr.Resolve(path)
-	if err != nil {
-		return mcp.NewToolResultErrorFromErr("invalid path", err), nil
-	}
-	info, err := os.Stat(abs)
-	if err != nil || !info.IsDir() {
+	info, err := s.mgr.Stat(path)
+	if err != nil || !info.IsDir {
 		return mcp.NewToolResultError("path must be a directory"), nil
 	}
 	ttl, err := s.resolveAccessTTL(req)
@@ -474,8 +462,8 @@ func (s *Server) handlePreviewSiteURL(ctx context.Context, req mcp.CallToolReque
 	}
 	link := "/preview-site/" + token + "/"
 	var b strings.Builder
-	fmt.Fprintf(&b, "Preview site: GET %s\n", absoluteURL(ctx, req, link))
-	if _, err := os.Stat(filepath.Join(abs, "index.html")); err != nil {
+	fmt.Fprintf(&b, "Preview site: GET %s\n", s.absoluteURL(ctx, req, link))
+	if _, err := s.mgr.Stat(strings.TrimSuffix(path, "/") + "/index.html"); err != nil {
 		b.WriteString("warning: index.html not found; the site root will return 404\n")
 	}
 	fmt.Fprintf(&b, "Expires at: %s\n", time.Unix(exp, 0).UTC().Format(time.RFC3339))
@@ -525,6 +513,9 @@ func formatBytes(n int64) string {
 }
 
 func (s *Server) handleContainerReset(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if !s.keyIsAdmin(KeyFromContext(ctx)) {
+		return mcp.NewToolResultError("container_reset requires an administrator key"), nil
+	}
 	wipe := req.GetBool("wipe_workspace", false)
 	if err := s.mgr.Reset(ctx, wipe); err != nil {
 		return mcp.NewToolResultErrorFromErr("reset failed", err), nil
@@ -544,17 +535,29 @@ func (s *Server) resolveAccessTTL(req mcp.CallToolRequest) (time.Duration, error
 	return s.mgr.ClampAccessTTL(requested)
 }
 
-func absoluteURL(ctx context.Context, req mcp.CallToolRequest, path string) string {
-	host, _ := ctx.Value(hostCtxKey{}).(string)
-	if host == "" {
-		host = req.Header.Get("X-Forwarded-Host")
+func (s *Server) absoluteURL(ctx context.Context, req mcp.CallToolRequest, p string) string {
+	if s.publicBaseURL != "" {
+		return s.publicBaseURL + p
 	}
+	host, _ := ctx.Value(hostCtxKey{}).(string)
 	scheme, _ := ctx.Value(schemeCtxKey{}).(string)
 	if scheme == "" {
 		scheme = "http"
 	}
 	if host == "" {
-		return path
+		return p
 	}
-	return scheme + "://" + host + path
+	return scheme + "://" + host + p
+}
+
+func toolTimeout(req mcp.CallToolRequest) time.Duration {
+	secs := req.GetFloat("timeout_seconds", 0)
+	if secs <= 0 {
+		return 0
+	}
+	d := time.Duration(secs * float64(time.Second))
+	if d > time.Hour {
+		return time.Hour
+	}
+	return d
 }

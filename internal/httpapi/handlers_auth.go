@@ -32,6 +32,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	body.Username = strings.TrimSpace(body.Username)
 	if err := auth.ValidateUsername(body.Username); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -40,6 +41,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	limiterKey := "register|" + clientIP(r)
+	if ok, wait := s.registerLimiter.allow(limiterKey); !ok {
+		secs := int(wait.Seconds()) + 1
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("too many registrations, retry in %d seconds", secs))
+		return
+	}
+	s.registerLimiter.fail(limiterKey)
+
+	s.registerMu.Lock()
+	defer s.registerMu.Unlock()
 
 	count, err := s.store.CountUsers()
 	if err != nil {
@@ -69,7 +82,11 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	user, err := s.store.CreateUser(body.Username, hash, role)
 	if err != nil {
-		writeErr(w, http.StatusConflict, "username already exists")
+		if db.IsUniqueViolation(err) {
+			writeErr(w, http.StatusConflict, "username already exists")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "database error")
 		return
 	}
 	if err := s.issueSession(w, user.ID); err != nil {
@@ -88,23 +105,30 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	limiterKey := clientIP(r) + "|" + strings.ToLower(strings.TrimSpace(body.Username))
-	if ok, wait := s.loginLimiter.allow(limiterKey); !ok {
-		secs := int(wait.Seconds()) + 1
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		_ = s.store.AddAudit(nil, nil, "login_blocked", "username="+body.Username, clientIP(r))
-		writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("too many failed attempts, retry in %d seconds", secs))
-		return
+	body.Username = strings.TrimSpace(body.Username)
+	ip := clientIP(r)
+	ipKey := "ip|" + ip
+	userKey := ip + "|" + strings.ToLower(body.Username)
+	for _, key := range []string{ipKey, userKey} {
+		if ok, wait := s.loginLimiter.allow(key); !ok {
+			secs := int(wait.Seconds()) + 1
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			_ = s.store.AddAudit(nil, nil, "login_blocked", "username="+body.Username, ip)
+			writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("too many failed attempts, retry in %d seconds", secs))
+			return
+		}
 	}
 
 	user, err := s.store.GetUserByUsername(body.Username)
 	if err != nil || !auth.CheckPassword(user.PasswordHash, body.Password) {
-		s.loginLimiter.fail(limiterKey)
-		_ = s.store.AddAudit(nil, nil, "login_failed", "username="+body.Username, clientIP(r))
+		s.loginLimiter.fail(ipKey)
+		s.loginLimiter.fail(userKey)
+		_ = s.store.AddAudit(nil, nil, "login_failed", "username="+body.Username, ip)
 		writeErr(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
-	s.loginLimiter.reset(limiterKey)
+	s.loginLimiter.reset(userKey)
+	s.loginLimiter.reset(ipKey)
 	if err := s.issueSession(w, user.ID); err != nil {
 		writeErr(w, http.StatusInternalServerError, "session failed")
 		return

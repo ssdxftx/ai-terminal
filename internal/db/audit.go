@@ -20,6 +20,15 @@ func (s *Store) AddAudit(userID, keyID *int64, action, detail, ip string) error 
 	return err
 }
 
+// DeleteAuditBefore removes audit rows older than the given unix time.
+func (s *Store) DeleteAuditBefore(cutoff int64) (int64, error) {
+	res, err := s.db.Exec(`DELETE FROM audit_logs WHERE created_at < ?`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // ListAudit returns the most recent events.
 func (s *Store) ListAudit(limit, offset int) ([]*AuditLog, error) {
 	if limit <= 0 || limit > 500 {

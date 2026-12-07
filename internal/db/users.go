@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -34,6 +35,7 @@ func (s *Store) CountAdmins() (int, error) {
 
 // CreateUser inserts a new account and returns it.
 func (s *Store) CreateUser(username, passwordHash, role string) (*User, error) {
+	username = strings.TrimSpace(username)
 	now := time.Now().Unix()
 	res, err := s.db.Exec(`INSERT INTO users(username, password_hash, role, created_at) VALUES(?,?,?,?)`,
 		username, passwordHash, role, now)
@@ -65,6 +67,7 @@ func scanUser(row *sql.Row) (*User, error) {
 
 // GetUserByUsername looks up an account by name.
 func (s *Store) GetUserByUsername(username string) (*User, error) {
+	username = strings.TrimSpace(username)
 	return scanUser(s.db.QueryRow(
 		`SELECT id, username, password_hash, role, created_at, last_login_at FROM users WHERE username = ?`, username))
 }
@@ -75,9 +78,10 @@ func (s *Store) GetUserByID(id int64) (*User, error) {
 		`SELECT id, username, password_hash, role, created_at, last_login_at FROM users WHERE id = ?`, id))
 }
 
-// ListUsers returns all accounts ordered by creation time.
+// ListUsers returns all accounts ordered by creation time. Password hashes are
+// not loaded because the admin user list never needs them.
 func (s *Store) ListUsers() ([]*User, error) {
-	rows, err := s.db.Query(`SELECT id, username, password_hash, role, created_at, last_login_at FROM users ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id, username, role, created_at, last_login_at FROM users ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +90,7 @@ func (s *Store) ListUsers() ([]*User, error) {
 	for rows.Next() {
 		var u User
 		var last sql.NullInt64
-		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.CreatedAt, &last); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &u.CreatedAt, &last); err != nil {
 			return nil, err
 		}
 		if last.Valid {
@@ -108,6 +112,53 @@ func (s *Store) UpdateUserRole(id int64, role string) error {
 func (s *Store) TouchLastLogin(id int64) error {
 	_, err := s.db.Exec(`UPDATE users SET last_login_at = ? WHERE id = ?`, time.Now().Unix(), id)
 	return err
+}
+
+// UpdateUserAtomic applies role and password changes in one transaction. It
+// returns false without changing anything when the update would demote the
+// last administrator.
+func (s *Store) UpdateUserAtomic(id int64, role, passwordHash *string, clearSessions bool) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var currentRole string
+	if err := tx.QueryRow(`SELECT role FROM users WHERE id = ?`, id).Scan(&currentRole); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		return false, err
+	}
+	if role != nil {
+		if currentRole == "admin" && *role == "user" {
+			var admins int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&admins); err != nil {
+				return false, err
+			}
+			if admins <= 1 {
+				return false, nil
+			}
+		}
+		if _, err := tx.Exec(`UPDATE users SET role = ? WHERE id = ?`, *role, id); err != nil {
+			return false, err
+		}
+	}
+	if passwordHash != nil {
+		if _, err := tx.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, *passwordHash, id); err != nil {
+			return false, err
+		}
+		if clearSessions {
+			if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
+				return false, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // SetPassword updates the password hash of an account.

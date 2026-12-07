@@ -28,7 +28,10 @@ func (m *Manager) signingSecret() (string, error) {
 	if secret != "" {
 		return secret, nil
 	}
-	secret = auth.MustRandomID(32)
+	secret, err = auth.RandomID(32)
+	if err != nil {
+		return "", err
+	}
 	if err := m.store.SetSetting(signingSecretKey, secret); err != nil {
 		return "", err
 	}

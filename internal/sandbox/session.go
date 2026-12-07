@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -17,7 +16,11 @@ import (
 	"time"
 )
 
-const maxSessionCommandBytes = 60 << 10
+const (
+	maxSessionCommandBytes = 60 << 10
+	maxSessions            = 128
+	maxSessionOutputBytes  = 8 << 20
+)
 
 var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
@@ -26,22 +29,27 @@ type shellSession struct {
 	mu sync.Mutex
 }
 
-func (m *Manager) sessionState(id string) *shellSession {
+func (m *Manager) getSession(id string) *shellSession {
+	m.sessMu.Lock()
+	defer m.sessMu.Unlock()
+	return m.sessions[id]
+}
+
+func (m *Manager) sessionState(id string) (*shellSession, error) {
 	m.sessMu.Lock()
 	defer m.sessMu.Unlock()
 	if m.sessions == nil {
 		m.sessions = make(map[string]*shellSession)
 	}
-	s := m.sessions[id]
-	if s == nil {
-		s = &shellSession{id: id}
-		m.sessions[id] = s
+	if s := m.sessions[id]; s != nil {
+		return s, nil
 	}
-	return s
-}
-
-func (m *Manager) sessionDir(id string) string {
-	return filepath.Join(m.cfg.SandboxWorkspace, ".sessions", id)
+	if len(m.sessions) >= maxSessions {
+		return nil, fmt.Errorf("too many sessions (max %d); close unused sessions first", maxSessions)
+	}
+	s := &shellSession{id: id}
+	m.sessions[id] = s
+	return s, nil
 }
 
 // ExecSession runs a command inside a persistent shell. The shell keeps cd,
@@ -56,29 +64,43 @@ func (m *Manager) ExecSession(ctx context.Context, command, sessionID string, ti
 	if len(command) > maxSessionCommandBytes {
 		return nil, fmt.Errorf("command exceeds %d bytes; use exec for large commands", maxSessionCommandBytes)
 	}
+	if timeout <= 0 {
+		timeout = m.cfg.ExecTimeout
+	}
+	timeout = clampExecTimeout(timeout)
 	meta, err := m.Ensure(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if timeout <= 0 {
-		timeout = m.cfg.ExecTimeout
+	if err := m.ensureRuntimeDirs(); err != nil {
+		return nil, err
 	}
+	release, err := m.execSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	m.beginActivity()
+	defer m.endActivity()
 
-	session := m.sessionState(sessionID)
+	session, err := m.sessionState(sessionID)
+	if err != nil {
+		return nil, err
+	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
-	dir := m.sessionDir(sessionID)
-	if err := os.MkdirAll(dir, 0o777); err != nil {
-		return nil, fmt.Errorf("create session dir: %w", err)
+	if err := m.writeRuntime("sessions/"+sessionID+"/start.sh", []byte(sessionScript(sessionID)), 0o755); err != nil {
+		return nil, fmt.Errorf("write session script: %w", err)
 	}
 	if err := m.ensureSessionShell(ctx, meta.ContainerID, sessionID); err != nil {
 		return nil, err
 	}
+	m.truncateSessionOutput(sessionID)
 
-	outPath := filepath.Join(dir, "out")
+	outName := "sessions/" + sessionID + "/out"
 	startSize := int64(0)
-	if st, err := os.Stat(outPath); err == nil {
+	if st, err := m.statRuntime(outName); err == nil {
 		startSize = st.Size()
 	}
 
@@ -95,14 +117,14 @@ func (m *Manager) ExecSession(ctx context.Context, command, sessionID string, ti
 
 	start := time.Now()
 	writeDeadline := time.Now().Add(10 * time.Second)
-	if err := writeFIFO(filepath.Join(dir, "in"), []byte(payload), writeDeadline); err != nil {
+	if err := m.writeFIFO("sessions/"+sessionID+"/in", []byte(payload), writeDeadline); err != nil {
 		m.killSession(ctx, sessionID)
 		return nil, fmt.Errorf("write session: %w", err)
 	}
 
 	deadline := time.Now().Add(timeout)
 	for {
-		chunk, truncated, err := readWindow(outPath, startSize, int64(m.cfg.MaxOutputBytes)*2)
+		chunk, truncated, err := m.readWindowRuntime(outName, startSize, int64(m.cfg.MaxOutputBytes)*2)
 		if err == nil {
 			if exitCode, output, done := parseSessionOutput(chunk, begin, end); done {
 				elapsed := time.Since(start)
@@ -123,7 +145,7 @@ func (m *Manager) ExecSession(ctx context.Context, command, sessionID string, ti
 			}
 		}
 		if time.Now().After(deadline) {
-			chunk, _, _ := readWindow(outPath, startSize, int64(m.cfg.MaxOutputBytes))
+			chunk, _, _ := m.readWindowRuntime(outName, startSize, int64(m.cfg.MaxOutputBytes))
 			output := partialSessionOutput(chunk, begin)
 			m.killSession(ctx, sessionID)
 			if m.cfg.OutputLimit > 0 && len(output) > m.cfg.OutputLimit {
@@ -147,15 +169,9 @@ func (m *Manager) ExecSession(ctx context.Context, command, sessionID string, ti
 }
 
 func (m *Manager) ensureSessionShell(ctx context.Context, containerID, id string) error {
-	dir := m.sessionDir(id)
-	script := sessionScript(id)
-	scriptPath := filepath.Join(dir, "start.sh")
-	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
-		return fmt.Errorf("write session script: %w", err)
-	}
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	out, code, err := m.execRaw(runCtx, containerID, []string{"sh", "/workspace/.sessions/" + id + "/start.sh"})
+	out, code, err := m.execRaw(runCtx, containerID, []string{"sh", runtimeContainerDir + "/sessions/" + id + "/start.sh"})
 	if err != nil {
 		return fmt.Errorf("start session shell: %w", err)
 	}
@@ -167,7 +183,7 @@ func (m *Manager) ensureSessionShell(ctx context.Context, containerID, id string
 
 func sessionScript(id string) string {
 	return `#!/bin/sh
-dir=/workspace/.sessions/` + id + `
+dir=/run/ai-terminal/sessions/` + id + `
 mkdir -p "$dir" || exit 1
 [ -p "$dir/in" ] || mkfifo "$dir/in" || exit 1
 start_keep() {
@@ -185,9 +201,14 @@ start_shell
 `
 }
 
-func writeFIFO(path string, data []byte, deadline time.Time) error {
+func (m *Manager) writeFIFO(name string, data []byte, deadline time.Time) error {
+	root, err := m.openRuntimeRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	for {
-		f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		f, err := root.OpenFile(name, os.O_WRONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 		if err == nil {
 			_, werr := f.Write(data)
 			_ = f.Close()
@@ -203,8 +224,13 @@ func writeFIFO(path string, data []byte, deadline time.Time) error {
 	}
 }
 
-func readWindow(path string, start, max int64) (string, bool, error) {
-	f, err := os.Open(path)
+func (m *Manager) readWindowRuntime(name string, start, max int64) (string, bool, error) {
+	root, err := m.openRuntimeRoot()
+	if err != nil {
+		return "", false, err
+	}
+	defer root.Close()
+	f, err := root.Open(name)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", false, nil
@@ -225,14 +251,42 @@ func readWindow(path string, start, max int64) (string, bool, error) {
 		offset = st.Size() - max
 		truncated = true
 	}
-	if _, err := f.Seek(offset, 0); err != nil {
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return "", truncated, err
 	}
-	data, err := io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, max))
 	if err != nil {
 		return string(data), truncated, nil
 	}
 	return string(data), truncated, nil
+}
+
+func (m *Manager) statRuntime(name string) (os.FileInfo, error) {
+	root, err := m.openRuntimeRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.Stat(name)
+}
+
+func (m *Manager) truncateSessionOutput(id string) {
+	name := "sessions/" + id + "/out"
+	st, err := m.statRuntime(name)
+	if err != nil || st.Size() <= maxSessionOutputBytes {
+		return
+	}
+	root, err := m.openRuntimeRoot()
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	f, err := root.OpenFile(name, os.O_WRONLY, 0)
+	if err != nil {
+		return
+	}
+	_ = f.Truncate(0)
+	_ = f.Close()
 }
 
 // parseSessionOutput extracts the command output and exit code between markers.
@@ -272,11 +326,12 @@ func (m *Manager) CloseSession(ctx context.Context, sessionID string) error {
 	if !sessionIDPattern.MatchString(sessionID) {
 		return errors.New("session_id must match [A-Za-z0-9_-]{1,64}")
 	}
-	session := m.sessionState(sessionID)
-	session.mu.Lock()
-	defer session.mu.Unlock()
+	if session := m.getSession(sessionID); session != nil {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+	}
 	m.killSession(ctx, sessionID)
-	if err := os.RemoveAll(m.sessionDir(sessionID)); err != nil {
+	if err := m.removeRuntimeAll("sessions/" + sessionID); err != nil {
 		return err
 	}
 	m.sessMu.Lock()
@@ -286,25 +341,24 @@ func (m *Manager) CloseSession(ctx context.Context, sessionID string) error {
 }
 
 func (m *Manager) killSession(ctx context.Context, sessionID string) {
-	dir := m.sessionDir(sessionID)
 	meta, err := m.store.GetSandbox(DefaultID)
 	if err != nil || meta.ContainerID == "" || m.cli == nil {
 		return
 	}
 	for _, name := range []string{"shell.pid", "keep.pid"} {
-		b, err := os.ReadFile(filepath.Join(dir, name))
+		b, err := m.readRuntime("sessions/" + sessionID + "/" + name)
 		if err != nil {
 			continue
 		}
-		pid := strings.TrimSpace(string(b))
-		if pid == "" {
+		pid, err := parsePID(string(b))
+		if err != nil {
 			continue
 		}
 		killCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		_, _, _ = m.execRaw(killCtx, meta.ContainerID, []string{"sh", "-c",
-			fmt.Sprintf("kill -KILL -%s 2>/dev/null || kill -KILL %s 2>/dev/null || true", pid, pid)})
+			fmt.Sprintf("kill -KILL -%d 2>/dev/null || kill -KILL %d 2>/dev/null || true", pid, pid)})
 		cancel()
-		_ = os.Remove(filepath.Join(dir, name))
+		_ = m.removeRuntime("sessions/" + sessionID + "/" + name)
 	}
 }
 

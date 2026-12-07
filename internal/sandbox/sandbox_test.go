@@ -29,7 +29,7 @@ func TestParseMemory(t *testing.T) {
 		"512m": 512 << 20,
 		"1g":   1 << 30,
 		"256k": 256 << 10,
-		"1024": 1024,
+		"1024": 1024 << 20,
 	}
 	for in, want := range cases {
 		got, err := parseMemory(in)
@@ -132,13 +132,13 @@ func TestCleanupJobs(t *testing.T) {
 	m := newTestManager(t)
 	old := time.Now().Add(-10 * 24 * time.Hour).Unix()
 	recent := time.Now().Unix()
-	if err := m.store.CreateJob("old", "default", "echo old", old); err != nil {
+	if err := m.store.CreateJob("old", "default", "echo old", old, db.JobOwner{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.store.FinishJob("old", 0, old); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.store.CreateJob("new", "default", "echo new", recent); err != nil {
+	if err := m.store.CreateJob("new", "default", "echo new", recent, db.JobOwner{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.store.FinishJob("new", 0, recent); err != nil {
