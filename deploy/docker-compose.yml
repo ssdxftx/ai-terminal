@@ -1,0 +1,36 @@
+services:
+  ai-terminal:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: ai-terminal:latest
+    container_name: ai-terminal
+    restart: unless-stopped
+    ports:
+      - "${AT_PORT:-8080}:8080"
+    environment:
+      # The data directory must use the SAME absolute path on host and in the
+      # container, because the sandbox bind mount is resolved by the host daemon.
+      AT_DATA_DIR: "${AT_DATA_HOST:-/opt/ai-terminal/data}"
+      AT_LISTEN_ADDR: ":8080"
+      AT_SANDBOX_IMAGE: "${AT_SANDBOX_IMAGE:-ai-terminal-sandbox:alpine}"
+      AT_SANDBOX_WORKSPACE: "${AT_DATA_HOST:-/opt/ai-terminal/data}/workspace"
+      AT_SANDBOX_NETWORK: "${AT_SANDBOX_NETWORK:-bridge}"
+      AT_SANDBOX_MEMORY: "${AT_SANDBOX_MEMORY:-512m}"
+      AT_SANDBOX_CPUS: "${AT_SANDBOX_CPUS:-1.0}"
+      AT_SANDBOX_PIDS: "${AT_SANDBOX_PIDS:-256}"
+      AT_SANDBOX_IDLE: "${AT_SANDBOX_IDLE:-30m}"
+      AT_EXEC_TIMEOUT: "${AT_EXEC_TIMEOUT:-120s}"
+      AT_OUTPUT_LIMIT: "${AT_OUTPUT_LIMIT:-100000}"
+      AT_SECURE_COOKIES: "${AT_SECURE_COOKIES:-false}"
+      # Optional public origin, e.g. https://mcp.example.com. When set, the
+      # legacy SSE transport returns an absolute message endpoint.
+      AT_PUBLIC_URL: "${AT_PUBLIC_URL:-}"
+    volumes:
+      - "${AT_DATA_HOST:-/opt/ai-terminal/data}:${AT_DATA_HOST:-/opt/ai-terminal/data}"
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

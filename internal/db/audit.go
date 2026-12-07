@@ -1,0 +1,46 @@
+package db
+
+import "time"
+
+// AuditLog is a single recorded event.
+type AuditLog struct {
+	ID        int64  `json:"id"`
+	UserID    *int64 `json:"user_id"`
+	KeyID     *int64 `json:"key_id"`
+	Action    string `json:"action"`
+	Detail    string `json:"detail"`
+	IP        string `json:"ip"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+// AddAudit appends an audit event.
+func (s *Store) AddAudit(userID, keyID *int64, action, detail, ip string) error {
+	_, err := s.db.Exec(`INSERT INTO audit_logs(user_id, key_id, action, detail, ip, created_at) VALUES(?,?,?,?,?,?)`,
+		userID, keyID, action, detail, ip, time.Now().Unix())
+	return err
+}
+
+// ListAudit returns the most recent events.
+func (s *Store) ListAudit(limit, offset int) ([]*AuditLog, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := s.db.Query(`SELECT id, user_id, key_id, action, detail, ip, created_at
+		FROM audit_logs ORDER BY id DESC LIMIT ? OFFSET ?`, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*AuditLog
+	for rows.Next() {
+		var a AuditLog
+		if err := rows.Scan(&a.ID, &a.UserID, &a.KeyID, &a.Action, &a.Detail, &a.IP, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &a)
+	}
+	return out, rows.Err()
+}

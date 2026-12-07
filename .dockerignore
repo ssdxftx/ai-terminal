@@ -1,0 +1,8 @@
+.git
+.gitignore
+data
+docs
+deploy/data
+*.db
+*.log
+tmp

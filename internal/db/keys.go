@@ -1,0 +1,139 @@
+package db
+
+import (
+	"database/sql"
+	"errors"
+	"time"
+)
+
+// MCPKey is a hashed API key granting a subset of MCP tools.
+type MCPKey struct {
+	ID          int64
+	UserID      int64
+	Name        string
+	KeyPrefix   string
+	KeyHash     string
+	Permissions int64
+	Enabled     bool
+	LastUsedAt  *int64
+	CreatedAt   int64
+}
+
+func scanKey(sc interface {
+	Scan(dest ...any) error
+}) (*MCPKey, error) {
+	var k MCPKey
+	var last sql.NullInt64
+	var enabled int
+	if err := sc.Scan(&k.ID, &k.UserID, &k.Name, &k.KeyPrefix, &k.KeyHash, &k.Permissions, &enabled, &last, &k.CreatedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	k.Enabled = enabled != 0
+	if last.Valid {
+		v := last.Int64
+		k.LastUsedAt = &v
+	}
+	return &k, nil
+}
+
+const keyColumns = `id, user_id, name, key_prefix, key_hash, permissions, enabled, last_used_at, created_at`
+
+// CreateKey inserts a new MCP key.
+func (s *Store) CreateKey(userID int64, name, prefix, hash string, perms int64) (*MCPKey, error) {
+	now := time.Now().Unix()
+	res, err := s.db.Exec(`INSERT INTO mcp_keys(user_id, name, key_prefix, key_hash, permissions, enabled, created_at)
+		VALUES(?,?,?,?,?,1,?)`, userID, name, prefix, hash, perms, now)
+	if err != nil {
+		return nil, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	return &MCPKey{ID: id, UserID: userID, Name: name, KeyPrefix: prefix, KeyHash: hash, Permissions: perms, Enabled: true, CreatedAt: now}, nil
+}
+
+// ListKeysByUser lists keys owned by a user.
+func (s *Store) ListKeysByUser(userID int64) ([]*MCPKey, error) {
+	rows, err := s.db.Query(`SELECT `+keyColumns+` FROM mcp_keys WHERE user_id = ? ORDER BY id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collectKeys(rows)
+}
+
+// ListAllKeys lists every key (admin view).
+func (s *Store) ListAllKeys() ([]*MCPKey, error) {
+	rows, err := s.db.Query(`SELECT ` + keyColumns + ` FROM mcp_keys ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collectKeys(rows)
+}
+
+func collectKeys(rows *sql.Rows) ([]*MCPKey, error) {
+	var out []*MCPKey
+	for rows.Next() {
+		k, err := scanKey(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+// GetKeyByHash finds a key by its hash.
+func (s *Store) GetKeyByHash(hash string) (*MCPKey, error) {
+	return scanKey(s.db.QueryRow(`SELECT `+keyColumns+` FROM mcp_keys WHERE key_hash = ?`, hash))
+}
+
+// GetKeyByID finds a key by id.
+func (s *Store) GetKeyByID(id int64) (*MCPKey, error) {
+	return scanKey(s.db.QueryRow(`SELECT `+keyColumns+` FROM mcp_keys WHERE id = ?`, id))
+}
+
+// UpdateKeyName renames a key.
+func (s *Store) UpdateKeyName(id int64, name string) error {
+	_, err := s.db.Exec(`UPDATE mcp_keys SET name = ? WHERE id = ?`, name, id)
+	return err
+}
+
+// UpdateKeySecret replaces the stored prefix and hash after rotation.
+func (s *Store) UpdateKeySecret(id int64, prefix, hash string) error {
+	_, err := s.db.Exec(`UPDATE mcp_keys SET key_prefix = ?, key_hash = ? WHERE id = ?`, prefix, hash, id)
+	return err
+}
+
+// UpdateKeyPermissions replaces the permission bitmask.
+func (s *Store) UpdateKeyPermissions(id int64, perms int64) error {
+	_, err := s.db.Exec(`UPDATE mcp_keys SET permissions = ? WHERE id = ?`, perms, id)
+	return err
+}
+
+// SetKeyEnabled toggles a key.
+func (s *Store) SetKeyEnabled(id int64, enabled bool) error {
+	v := 0
+	if enabled {
+		v = 1
+	}
+	_, err := s.db.Exec(`UPDATE mcp_keys SET enabled = ? WHERE id = ?`, v, id)
+	return err
+}
+
+// DeleteKey removes a key.
+func (s *Store) DeleteKey(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM mcp_keys WHERE id = ?`, id)
+	return err
+}
+
+// TouchKeyUsed updates the last-used timestamp.
+func (s *Store) TouchKeyUsed(id int64) error {
+	_, err := s.db.Exec(`UPDATE mcp_keys SET last_used_at = ? WHERE id = ?`, time.Now().Unix(), id)
+	return err
+}
