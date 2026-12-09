@@ -20,11 +20,16 @@ type Stats struct {
 
 // Stats collects CPU, memory, network and PID usage for the sandbox.
 func (m *Manager) Stats(ctx context.Context) (*Stats, error) {
-	meta, err := m.Ensure(ctx)
+	if m.isLocal() {
+		return m.localStats(ctx)
+	}
+	m.lifecycle.RLock()
+	meta, err := m.ensure(ctx, false)
+	m.lifecycle.RUnlock()
 	if err != nil {
 		return nil, err
 	}
-	resp, err := m.cli.ContainerStatsOneShot(ctx, meta.ContainerID)
+	resp, err := m.docker().ContainerStatsOneShot(ctx, meta.ContainerID)
 	if err != nil {
 		return nil, err
 	}

@@ -118,7 +118,7 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 			"status", status,
 			"bytes", rec.bytes,
 			"duration_ms", time.Since(start).Milliseconds(),
-			"ip", clientIP(r),
+			"ip", s.clientIP(r),
 		)
 	})
 }

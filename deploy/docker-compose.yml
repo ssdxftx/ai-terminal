@@ -6,6 +6,11 @@ services:
     image: ai-terminal:latest
     container_name: ai-terminal
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "${AT_PORT:-8080}:8080"
     environment:
@@ -13,17 +18,22 @@ services:
       # container, because the sandbox bind mount is resolved by the host daemon.
       AT_DATA_DIR: "${AT_DATA_HOST:-/opt/ai-terminal/data}"
       AT_LISTEN_ADDR: ":8080"
+      AT_SANDBOX_RUNTIME: "${AT_SANDBOX_RUNTIME:-docker}"
       AT_SANDBOX_IMAGE: "${AT_SANDBOX_IMAGE:-ai-terminal-sandbox:alpine}"
       AT_SANDBOX_WORKSPACE: "${AT_DATA_HOST:-/opt/ai-terminal/data}/workspace"
       AT_RUNTIME_DIR: "${AT_DATA_HOST:-/opt/ai-terminal/data}/runtime"
-      AT_SANDBOX_NETWORK: "${AT_SANDBOX_NETWORK:-bridge}"
+      AT_SANDBOX_NETWORK: "${AT_SANDBOX_NETWORK:-none}"
       AT_SANDBOX_MEMORY: "${AT_SANDBOX_MEMORY:-512m}"
       AT_SANDBOX_CPUS: "${AT_SANDBOX_CPUS:-1.0}"
       AT_SANDBOX_PIDS: "${AT_SANDBOX_PIDS:-256}"
       AT_SANDBOX_IDLE: "${AT_SANDBOX_IDLE:-30m}"
       AT_EXEC_TIMEOUT: "${AT_EXEC_TIMEOUT:-120s}"
       AT_OUTPUT_LIMIT: "${AT_OUTPUT_LIMIT:-100000}"
+      AT_MAX_OUTPUT_BYTES: "${AT_MAX_OUTPUT_BYTES:-4194304}"
+      AT_WORKSPACE_QUOTA: "${AT_WORKSPACE_QUOTA:-2147483648}"
+      AT_TRUSTED_PROXIES: "${AT_TRUSTED_PROXIES:-127.0.0.0/8,::1/128}"
       AT_SECURE_COOKIES: "${AT_SECURE_COOKIES:-true}"
+      AT_BOOTSTRAP_TOKEN: "${AT_BOOTSTRAP_TOKEN:-}"
       # Optional public origin, e.g. https://mcp.example.com. When set, the
       # legacy SSE transport returns an absolute message endpoint.
       AT_PUBLIC_URL: "${AT_PUBLIC_URL:-}"
@@ -32,9 +42,19 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,nosuid,size=256m
     cap_drop:
       - ALL
+    # Local mode needs these for the root entrypoint to chown the data volume
+    # and drop commands to the sandbox user. Docker mode does not use them.
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - FSETID
+      - KILL
+      - SETUID
+      - SETGID
     security_opt:
       - no-new-privileges:true
     healthcheck:

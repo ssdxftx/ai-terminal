@@ -39,7 +39,7 @@ func TestBitForTool(t *testing.T) {
 		"exec":         Exec,
 		"job_status":   ExecBackground,
 		"fs_list":      FSRead,
-		"fs_move":      FSWrite,
+		"fs_move":      FSDelete,
 		"fs_delete":    FSDelete,
 		"upload_url":   Upload,
 		"download_url": Download,

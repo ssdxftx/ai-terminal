@@ -3,6 +3,7 @@ package httpapi
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -116,7 +117,7 @@ func TestDirectoryArchiveDownload(t *testing.T) {
 	if len(m) != 2 {
 		t.Fatalf("no url in %q", text)
 	}
-	resp, err := env.client.Get(m[1])
+	resp, err := env.client.Get(resolveTestURL(env, m[1]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,6 +148,41 @@ func TestDirectoryArchiveDownload(t *testing.T) {
 	}
 }
 
+func TestDownloadSignatureCannotOpenArchive(t *testing.T) {
+	env := newTestEnv(t)
+	dir := filepath.Join(env.cfg.SandboxWorkspace, "project")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	downloadPath, archived, err := env.mgr.PrepareDownload(context.Background(), "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !archived {
+		t.Fatal("expected a directory archive")
+	}
+	name := strings.TrimPrefix(downloadPath, "@archive/")
+	exp, sig, err := env.mgr.SignTransfer("down", "@transfers/"+name, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := url.Values{}
+	q.Set("path", "@transfers/"+name)
+	q.Set("exp", strconv.FormatInt(exp, 10))
+	q.Set("sig", sig)
+	resp, err := env.client.Get(env.srv.URL + "/transfer/download?" + q.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.StatusCode)
+	}
+}
+
 func TestFSSearch(t *testing.T) {
 	env := newTestEnv(t)
 	env.do(t, "POST", "/api/register", map[string]string{"username": "admin", "password": "password123"}, nil)
@@ -172,6 +208,13 @@ func TestFSSearch(t *testing.T) {
 }
 
 func itoa(v int64) string { return strconv.FormatInt(v, 10) }
+
+func resolveTestURL(env *testEnv, raw string) string {
+	if strings.HasPrefix(raw, "/") {
+		return env.srv.URL + raw
+	}
+	return raw
+}
 
 func TestPreviewSite(t *testing.T) {
 	env := newTestEnv(t)
@@ -203,7 +246,7 @@ func TestPreviewSite(t *testing.T) {
 	if len(m) != 2 {
 		t.Fatalf("no url in %q", text)
 	}
-	base := m[1]
+	base := resolveTestURL(env, m[1])
 	if !strings.HasSuffix(base, "/") {
 		t.Fatalf("site url should end with slash: %q", base)
 	}
@@ -314,5 +357,66 @@ func TestAccessPolicySettings(t *testing.T) {
 	}
 	if delta := exp - time.Now().Unix(); delta > 65 {
 		t.Fatalf("effective ttl too long: %d seconds", delta)
+	}
+}
+
+func TestSignedURLsIgnoreRequestHost(t *testing.T) {
+	env := newTestEnv(t)
+	env.do(t, "POST", "/api/register", map[string]string{"username": "admin", "password": "password123"}, nil)
+	secret := env.createKey(t, []string{"download"})
+	if err := os.WriteFile(filepath.Join(env.cfg.SandboxWorkspace, "hello.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"download_url","arguments":{"path":"hello.txt"}}}`
+	req, err := http.NewRequest("POST", env.srv.URL+"/mcp/rpc", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "attacker.example"
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	text := toolText(t, string(raw))
+	if strings.Contains(text, "attacker.example") {
+		t.Fatalf("signed link used request Host: %q", text)
+	}
+	m := regexp.MustCompile(`GET (\S+)`).FindStringSubmatch(text)
+	if len(m) != 2 || !strings.HasPrefix(m[1], "/") {
+		t.Fatalf("expected relative link, got %q", text)
+	}
+}
+
+func TestDisablingAccessRevokesIssuedLink(t *testing.T) {
+	env := newTestEnv(t)
+	env.do(t, "POST", "/api/register", map[string]string{"username": "admin", "password": "password123"}, nil)
+	secret := env.createKey(t, []string{"download"})
+	if err := os.WriteFile(filepath.Join(env.cfg.SandboxWorkspace, "hello.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	status, raw := mcpRPC(t, env, secret, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"preview_url","arguments":{"path":"hello.txt"}}}`)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d", status)
+	}
+	text := toolText(t, raw)
+	m := regexp.MustCompile(`GET (\S+)`).FindStringSubmatch(text)
+	if len(m) != 2 {
+		t.Fatalf("no url in %q", text)
+	}
+	resp := env.do(t, "PATCH", "/api/settings", map[string]any{"access_enabled": false}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("disable status = %d", resp.StatusCode)
+	}
+	old, err := env.client.Get(resolveTestURL(env, m[1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Body.Close()
+	if old.StatusCode != http.StatusForbidden {
+		t.Fatalf("old link status = %d, want 403", old.StatusCode)
 	}
 }

@@ -46,3 +46,30 @@ func TestAccessPolicy(t *testing.T) {
 		t.Fatalf("clamp 2h = %v", ttl)
 	}
 }
+
+func TestDisableAccessRevokesExistingLinks(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	m := &Manager{store: store}
+
+	exp, sig, err := m.SignTransfer("down", "file.txt", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := m.SignSite("site", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetAccessPolicy(false, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.VerifyTransfer("down", "file.txt", exp, sig); !errors.Is(err, ErrAccessDisabled) {
+		t.Fatalf("transfer err = %v, want ErrAccessDisabled", err)
+	}
+	if _, _, err := m.VerifySite(token); !errors.Is(err, ErrAccessDisabled) {
+		t.Fatalf("site err = %v, want ErrAccessDisabled", err)
+	}
+}

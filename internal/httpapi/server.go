@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"hash/fnv"
-	"io"
 	"io/fs"
-	"net"
+	"mime"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +17,7 @@ import (
 	"github.com/ssdxftx/ai-terminal/internal/auth"
 	"github.com/ssdxftx/ai-terminal/internal/config"
 	"github.com/ssdxftx/ai-terminal/internal/db"
+	"github.com/ssdxftx/ai-terminal/internal/iputil"
 	"github.com/ssdxftx/ai-terminal/internal/mcp"
 	"github.com/ssdxftx/ai-terminal/internal/sandbox"
 	"github.com/ssdxftx/ai-terminal/web"
@@ -38,9 +39,21 @@ type Server struct {
 
 	registerMu      sync.Mutex
 	adminMu         sync.Mutex
+	settingsMu      sync.Mutex
+	keyMu           sync.Mutex
 	registerLimiter *loginLimiter
 	uploadSem       chan struct{}
+
+	streamMu     sync.Mutex
+	streamTotal  int
+	streamPerKey map[int64]int
 }
+
+const (
+	maxMCPStreams       = 64
+	maxMCPStreamsPerKey = 8
+	sseWriteIdleTimeout = 90 * time.Second
+)
 
 // New builds the HTTP server.
 func New(cfg *config.Config, store *db.Store, mgr *sandbox.Manager, mcpSrv *mcp.Server) *Server {
@@ -63,6 +76,62 @@ func (s *Server) Handler() http.Handler {
 	return s.securityHeaders(s.logRequests(s.csrf(s.mux)))
 }
 
+// streamGuard bounds concurrent MCP streaming connections globally and per
+// key. When idleTimeout is positive, each write extends a short write deadline
+// so a client that stops reading cannot pin the handler forever.
+func (s *Server) streamGuard(next http.Handler, idleTimeout time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := mcp.KeyFromContext(r.Context())
+		if key == nil {
+			writeErr(w, http.StatusUnauthorized, "missing api key")
+			return
+		}
+		if !s.acquireStream(key.UserID) {
+			writeErr(w, http.StatusTooManyRequests, "too many concurrent MCP streams")
+			return
+		}
+		defer s.releaseStream(key.UserID)
+		if idleTimeout > 0 {
+			rc := http.NewResponseController(w)
+			_ = rc.SetWriteDeadline(time.Now().Add(idleTimeout))
+			w = &idleResponseWriter{
+				ResponseWriter: w,
+				rc:             rc,
+				timeout:        idleTimeout,
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) acquireStream(keyID int64) bool {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	if s.streamPerKey == nil {
+		s.streamPerKey = make(map[int64]int)
+	}
+	if s.streamTotal >= maxMCPStreams || s.streamPerKey[keyID] >= maxMCPStreamsPerKey {
+		return false
+	}
+	s.streamTotal++
+	s.streamPerKey[keyID]++
+	return true
+}
+
+func (s *Server) releaseStream(keyID int64) {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	if s.streamPerKey[keyID] > 0 {
+		s.streamPerKey[keyID]--
+		if s.streamPerKey[keyID] == 0 {
+			delete(s.streamPerKey, keyID)
+		}
+	}
+	if s.streamTotal > 0 {
+		s.streamTotal--
+	}
+}
+
 // RunMaintenance periodically purges stale login-limiter entries.
 func (s *Server) RunMaintenance(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Minute)
@@ -74,6 +143,7 @@ func (s *Server) RunMaintenance(ctx context.Context) {
 				return
 			case <-ticker.C:
 				s.loginLimiter.cleanup()
+				s.registerLimiter.cleanup()
 			}
 		}
 	}()
@@ -99,7 +169,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/sandbox/reset", s.withAdmin(s.handleReset))
 	s.mux.HandleFunc("POST /api/sandbox/network", s.withAdmin(s.handleNetwork))
 	s.mux.HandleFunc("GET /api/jobs", s.withAuth(s.handleJobs))
-	s.mux.HandleFunc("POST /api/jobs/cleanup", s.withAdmin(s.handleJobsCleanup))
+	s.mux.HandleFunc("POST /api/jobs/cleanup", s.withAuth(s.handleJobsCleanup))
 	s.mux.HandleFunc("GET /api/settings", s.withAdmin(s.handleGetSettings))
 	s.mux.HandleFunc("PATCH /api/settings", s.withAdmin(s.handleUpdateSettings))
 	s.mux.HandleFunc("GET /api/users", s.withAdmin(s.handleListUsers))
@@ -108,6 +178,7 @@ func (s *Server) routes() {
 
 	// Signed transfer endpoints (no session; HMAC verified).
 	s.mux.HandleFunc("GET /transfer/download", s.handleTransferDownload)
+	s.mux.HandleFunc("GET /transfer/archive", s.handleTransferArchive)
 	s.mux.HandleFunc("GET /transfer/preview", s.handleTransferPreview)
 	s.mux.HandleFunc("GET /preview-site/{token}", s.handlePreviewSiteRedirect)
 	s.mux.HandleFunc("GET /preview-site/{token}/{rest...}", s.handlePreviewSite)
@@ -117,14 +188,14 @@ func (s *Server) routes() {
 	// Streamable HTTP (2025-03-26+) with a stateless fallback for clients
 	// that skip the initialize/session handshake.
 	s.mux.Handle("POST /mcp", s.mcpAuth(s.mcp.Handler()))
-	s.mux.Handle("GET /mcp", s.mcpAuth(s.mcp.Handler()))
+	s.mux.Handle("GET /mcp", s.mcpAuth(s.streamGuard(s.mcp.Handler(), sseWriteIdleTimeout)))
 	s.mux.Handle("DELETE /mcp", s.mcpAuth(s.mcp.Handler()))
 	s.mux.Handle("POST /mcp/rpc", s.mcpAuth(s.mcp.StatelessHandler()))
 
 	// Legacy HTTP+SSE transport (2024-11-05). Older clients open /sse and
 	// post messages to /message; some use /messages and session_id.
-	s.mux.Handle("GET /sse", s.mcpAuth(s.mcp.SSEHandler()))
-	s.mux.Handle("GET /sse/", s.mcpAuth(s.mcp.SSEHandler()))
+	s.mux.Handle("GET /sse", s.mcpAuth(s.streamGuard(s.mcp.SSEHandler(), sseWriteIdleTimeout)))
+	s.mux.Handle("GET /sse/", s.mcpAuth(s.streamGuard(s.mcp.SSEHandler(), sseWriteIdleTimeout)))
 	for _, path := range []string{"/message", "/message/", "/messages", "/messages/"} {
 		s.mux.Handle("POST "+path, s.mcpAuth(s.mcp.MessageHandler()))
 	}
@@ -146,22 +217,67 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		if s.cfg.SecureCookies {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
-		if needsDeadline(r.URL.Path) {
-			rc := http.NewResponseController(w)
-			_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
-			_ = rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
-		}
+		setResponseDeadlines(w, r.URL.Path)
 		next.ServeHTTP(w, r)
 	})
 }
 
-func needsDeadline(path string) bool {
+func setResponseDeadlines(w http.ResponseWriter, path string) {
+	rc := http.NewResponseController(w)
 	switch {
-	case strings.HasPrefix(path, "/sse"), strings.HasPrefix(path, "/mcp"),
-		strings.HasPrefix(path, "/transfer/"), strings.HasPrefix(path, "/preview-site/"):
-		return false
+	case strings.HasPrefix(path, "/sse"):
+		// SSE is a long-lived stream and keeps its unbounded write deadline.
+		return
+	case strings.HasPrefix(path, "/mcp"):
+		// MCP tool calls may run up to the maximum exec timeout. Keep a finite
+		// write deadline so a client that stops reading cannot pin a goroutine
+		// forever.
+		_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+		_ = rc.SetWriteDeadline(time.Now().Add(70 * time.Minute))
+	case path == "/api/sandbox/reset", path == "/api/sandbox/network":
+		// Container recreation can exceed the ordinary API deadline.
+		_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Minute))
+	case path == "/api/settings":
+		// Settings may apply a network change and then roll it back.
+		_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+		_ = rc.SetWriteDeadline(time.Now().Add(12 * time.Minute))
+	case strings.HasPrefix(path, "/transfer/"), strings.HasPrefix(path, "/preview-site/"):
+		// Large transfers get a generous but finite deadline so a slow client
+		// cannot hold a goroutine and file descriptor forever.
+		_ = rc.SetReadDeadline(time.Now().Add(10 * time.Minute))
+		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Minute))
+	default:
+		_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+		_ = rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
 	}
-	return true
+}
+
+type staticAsset struct {
+	data  []byte
+	ctype string
+	etag  string
+}
+
+var staticAssets sync.Map
+
+func loadStatic(path string) (staticAsset, bool) {
+	if v, ok := staticAssets.Load(path); ok {
+		return v.(staticAsset), true
+	}
+	data, err := fs.ReadFile(web.FS, path)
+	if err != nil {
+		return staticAsset{}, false
+	}
+	ctype := mime.TypeByExtension(filepath.Ext(path))
+	if ctype == "" {
+		ctype = http.DetectContentType(data)
+	}
+	sum := fnv.New64a()
+	_, _ = sum.Write(data)
+	asset := staticAsset{data: data, ctype: ctype, etag: `"` + strconv.FormatUint(sum.Sum64(), 16) + `"`}
+	staticAssets.Store(path, asset)
+	return asset, true
 }
 
 func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
@@ -169,7 +285,7 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	if path == "" {
 		path = "index.html"
 	}
-	if strings.Contains(path, "..") {
+	if hasDotDot(path) {
 		http.NotFound(w, r)
 		return
 	}
@@ -179,44 +295,31 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := fs.ReadFile(web.FS, path)
-	if err != nil {
+	asset, ok := loadStatic(path)
+	if !ok {
 		// Unknown path: serve the SPA shell for client-side routing.
-		data, err = fs.ReadFile(web.FS, "index.html")
-		if err != nil {
+		asset, ok = loadStatic("index.html")
+		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(data)
-		return
 	}
-	switch {
-	case strings.HasSuffix(path, ".js"):
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-	case strings.HasSuffix(path, ".css"):
-		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	case strings.HasSuffix(path, ".html"):
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	}
-	sum := fnv.New64a()
-	_, _ = sum.Write(data)
-	etag := `"` + strconv.FormatUint(sum.Sum64(), 16) + `"`
-	w.Header().Set("ETag", etag)
-	if r.Header.Get("If-None-Match") == etag {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
+	w.Header().Set("Content-Type", asset.ctype)
+	w.Header().Set("ETag", asset.etag)
 	if strings.HasSuffix(path, ".js") || strings.HasSuffix(path, ".css") {
 		w.Header().Set("Cache-Control", "public, max-age=300")
 	} else {
 		w.Header().Set("Cache-Control", "no-cache")
 	}
-	_, _ = w.Write(data)
+	if r.Header.Get("If-None-Match") == asset.etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	_, _ = w.Write(asset.data)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "docker": s.mgr.Available()})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "available": s.mgr.Available(), "docker": s.mgr.Available(), "runtime": s.mgr.Runtime()})
 }
 
 // ---- middleware ----
@@ -306,35 +409,35 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid request body")
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
+		} else {
+			writeErr(w, http.StatusBadRequest, "invalid request body")
+		}
 		return false
 	}
 	return true
 }
 
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	// Only trust forwarding headers when the immediate peer is a local proxy.
-	// This prevents clients from spoofing their IP when exposed directly.
-	peer := net.ParseIP(host)
-	if peer != nil && (peer.IsLoopback() || peer.IsPrivate()) {
-		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-			first := strings.TrimSpace(strings.Split(fwd, ",")[0])
-			if net.ParseIP(first) != nil {
-				return first
-			}
-		}
-		if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" && net.ParseIP(real) != nil {
-			return real
+func hasDotDot(path string) bool {
+	for _, segment := range strings.Split(path, "/") {
+		if segment == ".." {
+			return true
 		}
 	}
-	return host
+	return false
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	trusted := s.cfg.TrustedProxies
+	if trusted == nil {
+		trusted = iputil.LoopbackTrustedProxies()
+	}
+	return trusted.ClientIP(r)
 }
 
 func parseID(s string) (int64, error) {

@@ -60,6 +60,10 @@ func HashPassword(pw string) (string, error) {
 	return string(b), nil
 }
 
+// DummyPasswordHash is a valid bcrypt hash used to equalize login timing when
+// the username does not exist. It does not correspond to any real account.
+const DummyPasswordHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+
 // CheckPassword verifies a password against a bcrypt hash in constant time.
 func CheckPassword(hash, pw string) bool {
 	err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(pw))

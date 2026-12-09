@@ -2,11 +2,14 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ssdxftx/ai-terminal/internal/iputil"
 )
 
 // Config holds all runtime configuration. Values are loaded from environment
@@ -16,14 +19,16 @@ type Config struct {
 	DataDir    string
 	DBPath     string
 
-	SecureCookies bool
-	SessionTTL    time.Duration
-	AllowRegister bool
+	SecureCookies  bool
+	SessionTTL     time.Duration
+	AllowRegister  bool
+	BootstrapToken string
 
 	LoginMaxAttempts int
 	LoginWindow      time.Duration
 	LoginBlock       time.Duration
 
+	SandboxRuntime     string
 	SandboxImage       string
 	SandboxNetwork     string
 	SandboxMemory      string
@@ -35,11 +40,15 @@ type Config struct {
 	ExecTimeout        time.Duration
 	OutputLimit        int
 	MaxOutputBytes     int64
+	WorkspaceQuota     int64
 
 	// PublicBaseURL is the externally reachable origin (for example
 	// https://mcp.example.com). When set, legacy SSE clients receive an
 	// absolute message endpoint instead of a relative path.
 	PublicBaseURL string
+
+	// TrustedProxies lists peers allowed to supply forwarding headers.
+	TrustedProxies *iputil.TrustedProxies
 }
 
 func env(key, def string) string {
@@ -109,6 +118,17 @@ func envDuration(key string, def time.Duration) time.Duration {
 	return d
 }
 
+func splitCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
 // Load reads configuration from the environment.
 func Load() (*Config, error) {
 	dataDir := env("AT_DATA_DIR", "./data")
@@ -117,6 +137,9 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("resolve data dir: %w", err)
 	}
 	dataDir = abs
+	if err := validateHostDir("data dir", dataDir); err != nil {
+		return nil, err
+	}
 
 	workspace := env("AT_SANDBOX_WORKSPACE", filepath.Join(dataDir, "workspace"))
 	workspace, err = filepath.Abs(workspace)
@@ -128,14 +151,56 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve runtime dir: %w", err)
 	}
+	for _, p := range []struct {
+		label string
+		path  string
+	}{
+		{"sandbox workspace", workspace},
+		{"runtime dir", runtimeDir},
+	} {
+		// Docker bind syntax uses ':' and ',' as separators. Reject paths that
+		// would be parsed as a different mount specification.
+		if strings.ContainsAny(p.path, ":,") {
+			return nil, fmt.Errorf("%s must not contain ':' or ','", p.label)
+		}
+	}
 	if err := validateHostDir("sandbox workspace", workspace); err != nil {
 		return nil, err
 	}
 	if err := validateHostDir("runtime dir", runtimeDir); err != nil {
 		return nil, err
 	}
-	if pathContains(workspace, runtimeDir) || pathContains(runtimeDir, workspace) {
+	if pathContains(canonicalHostPath(workspace), canonicalHostPath(runtimeDir)) ||
+		pathContains(canonicalHostPath(runtimeDir), canonicalHostPath(workspace)) {
 		return nil, fmt.Errorf("sandbox workspace and runtime dir must not contain each other")
+	}
+
+	dbPath := env("AT_DB_PATH", filepath.Join(dataDir, "ai-terminal.db"))
+	dbPath, err = filepath.Abs(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve database path: %w", err)
+	}
+	if err := validateHostDir("database", dbPath); err != nil {
+		return nil, err
+	}
+	realDB := canonicalHostPath(dbPath)
+	if pathContains(canonicalHostPath(workspace), realDB) || pathContains(canonicalHostPath(runtimeDir), realDB) {
+		return nil, fmt.Errorf("database must not be inside the sandbox workspace or runtime dir")
+	}
+
+	runtimeMode := strings.ToLower(strings.TrimSpace(env("AT_SANDBOX_RUNTIME", "docker")))
+	if runtimeMode != "docker" && runtimeMode != "local" {
+		return nil, fmt.Errorf("AT_SANDBOX_RUNTIME must be docker or local")
+	}
+	network := strings.TrimSpace(env("AT_SANDBOX_NETWORK", "none"))
+	if network != "none" && network != "bridge" {
+		return nil, fmt.Errorf("AT_SANDBOX_NETWORK must be none or bridge")
+	}
+	if runtimeMode == "local" {
+		// A single process cannot be detached from the container network
+		// namespace without extra privileges. Report the real state instead of
+		// claiming the sandbox is offline.
+		network = "bridge"
 	}
 
 	publicURL := strings.TrimRight(env("AT_PUBLIC_URL", ""), "/")
@@ -144,21 +209,28 @@ func Load() (*Config, error) {
 		secureCookies = true
 	}
 
+	trustedProxies, err := iputil.NewTrustedProxies(splitCSV(env("AT_TRUSTED_PROXIES", "127.0.0.0/8,::1/128")))
+	if err != nil {
+		return nil, fmt.Errorf("parse trusted proxies: %w", err)
+	}
+
 	cfg := &Config{
 		ListenAddr: env("AT_LISTEN_ADDR", ":8080"),
 		DataDir:    dataDir,
-		DBPath:     env("AT_DB_PATH", filepath.Join(dataDir, "ai-terminal.db")),
+		DBPath:     dbPath,
 
-		SecureCookies: secureCookies,
-		SessionTTL:    envDuration("AT_SESSION_TTL", 7*24*time.Hour),
-		AllowRegister: envBool("AT_ALLOW_REGISTER", true),
+		SecureCookies:  secureCookies,
+		SessionTTL:     envDuration("AT_SESSION_TTL", 7*24*time.Hour),
+		AllowRegister:  envBool("AT_ALLOW_REGISTER", true),
+		BootstrapToken: strings.TrimSpace(env("AT_BOOTSTRAP_TOKEN", "")),
 
 		LoginMaxAttempts: envInt("AT_LOGIN_MAX_ATTEMPTS", 5),
 		LoginWindow:      envDuration("AT_LOGIN_WINDOW", 15*time.Minute),
 		LoginBlock:       envDuration("AT_LOGIN_BLOCK", 15*time.Minute),
 
+		SandboxRuntime:     runtimeMode,
 		SandboxImage:       env("AT_SANDBOX_IMAGE", "ai-terminal-sandbox:alpine"),
-		SandboxNetwork:     env("AT_SANDBOX_NETWORK", "bridge"),
+		SandboxNetwork:     network,
 		SandboxMemory:      env("AT_SANDBOX_MEMORY", "512m"),
 		SandboxCPUs:        envFloat("AT_SANDBOX_CPUS", 1.0),
 		SandboxPidsLimit:   envInt64("AT_SANDBOX_PIDS", 256),
@@ -168,17 +240,58 @@ func Load() (*Config, error) {
 		ExecTimeout:        envDuration("AT_EXEC_TIMEOUT", 120*time.Second),
 		OutputLimit:        envInt("AT_OUTPUT_LIMIT", 100000),
 		MaxOutputBytes:     envInt64("AT_MAX_OUTPUT_BYTES", 4<<20),
+		WorkspaceQuota:     envInt64("AT_WORKSPACE_QUOTA", 2<<30),
 		PublicBaseURL:      publicURL,
+		TrustedProxies:     trustedProxies,
 	}
 
-	if cfg.OutputLimit <= 0 {
-		cfg.OutputLimit = 100000
+	if cfg.OutputLimit < 1024 {
+		cfg.OutputLimit = 1024
+	}
+	if cfg.OutputLimit > 1<<20 {
+		cfg.OutputLimit = 1 << 20
+	}
+	if cfg.MaxOutputBytes < 64<<10 {
+		cfg.MaxOutputBytes = 64 << 10
+	}
+	if cfg.MaxOutputBytes > 64<<20 {
+		cfg.MaxOutputBytes = 64 << 20
+	}
+	if cfg.ExecTimeout < time.Second {
+		cfg.ExecTimeout = time.Second
+	}
+	if cfg.ExecTimeout > time.Hour {
+		cfg.ExecTimeout = time.Hour
+	}
+	if cfg.SessionTTL < 5*time.Minute {
+		cfg.SessionTTL = 5 * time.Minute
+	}
+	if cfg.SessionTTL > 30*24*time.Hour {
+		cfg.SessionTTL = 30 * 24 * time.Hour
+	}
+	if math.IsNaN(cfg.SandboxCPUs) || math.IsInf(cfg.SandboxCPUs, 0) {
+		return nil, fmt.Errorf("AT_SANDBOX_CPUS must be a finite number")
 	}
 	if cfg.SandboxCPUs <= 0 {
 		cfg.SandboxCPUs = 1.0
 	}
+	if cfg.SandboxCPUs > 64 {
+		return nil, fmt.Errorf("AT_SANDBOX_CPUS must not exceed 64")
+	}
 	if cfg.SandboxPidsLimit <= 0 {
 		cfg.SandboxPidsLimit = 256
+	}
+	if cfg.SandboxPidsLimit > 65536 {
+		return nil, fmt.Errorf("AT_SANDBOX_PIDS must not exceed 65536")
+	}
+	if cfg.WorkspaceQuota <= 0 {
+		cfg.WorkspaceQuota = 2 << 30
+	}
+	if cfg.WorkspaceQuota < 64<<20 {
+		cfg.WorkspaceQuota = 64 << 20
+	}
+	if cfg.WorkspaceQuota > 64<<30 {
+		cfg.WorkspaceQuota = 64 << 30
 	}
 	if cfg.LoginMaxAttempts <= 0 {
 		cfg.LoginMaxAttempts = 5
@@ -194,28 +307,115 @@ func Load() (*Config, error) {
 
 // EnsureDirs creates the data, database, workspace and runtime directories.
 func (c *Config) EnsureDirs() error {
-	for _, dir := range []string{c.DataDir, filepath.Dir(c.DBPath), c.SandboxWorkspace, c.RuntimeDir} {
-		if strings.TrimSpace(dir) == "" {
+	dirs := []struct {
+		label string
+		path  string
+	}{
+		{"data dir", c.DataDir},
+		{"sandbox workspace", c.SandboxWorkspace},
+		{"runtime dir", c.RuntimeDir},
+	}
+	if strings.TrimSpace(c.DBPath) != "" {
+		dirs = append(dirs, struct {
+			label string
+			path  string
+		}{"database dir", filepath.Dir(c.DBPath)})
+	}
+	for _, d := range dirs {
+		if strings.TrimSpace(d.path) == "" {
 			continue
 		}
-		if err := os.MkdirAll(dir, 0o750); err != nil {
-			return fmt.Errorf("create dir %s: %w", dir, err)
+		if err := validateHostDir(d.label, d.path); err != nil {
+			return err
+		}
+		mode := c.dirMode(d.label)
+		if d.label == "database dir" && c.SandboxRuntime == "local" && filepath.Clean(d.path) != filepath.Clean(c.DataDir) {
+			mode = 0o700
+		}
+		if err := os.MkdirAll(d.path, mode); err != nil {
+			return fmt.Errorf("create %s %s: %w", d.label, d.path, err)
+		}
+		if err := restrictDir(d.path, c.DataDir, mode); err != nil {
+			return fmt.Errorf("restrict %s %s: %w", d.label, d.path, err)
 		}
 	}
 	return nil
 }
 
+func (c *Config) dirMode(label string) os.FileMode {
+	if c.SandboxRuntime == "local" {
+		switch label {
+		case "data dir", "database dir":
+			return 0o711
+		case "sandbox workspace", "runtime dir":
+			return 0o770 | os.ModeSetgid
+		}
+	}
+	return 0o750
+}
+
 func validateHostDir(label, dir string) error {
-	clean := filepath.Clean(dir)
+	clean := canonicalHostPath(dir)
 	if clean == string(filepath.Separator) {
 		return fmt.Errorf("%s must not be the filesystem root", label)
 	}
-	for _, forbidden := range []string{"/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/home", "/var/run", "/run", "/usr", "/bin", "/sbin", "/lib", "/lib64"} {
+	// Shared system roots are only rejected as an exact path. Dedicated
+	// subdirectories such as /home/app/ai-terminal remain valid.
+	for _, root := range []string{"/root", "/home", "/tmp", "/var/tmp", "/var", "/opt", "/srv", "/mnt", "/media"} {
+		if clean == filepath.Clean(root) {
+			return fmt.Errorf("%s must not be %s", label, root)
+		}
+	}
+	// These are shared subdirectories owned by other services. A dedicated
+	// application directory below them (for example /var/lib/ai-terminal) is
+	// still allowed.
+	for _, shared := range []string{
+		"/var/lib", "/var/log", "/var/cache", "/var/spool", "/var/mail",
+		"/var/backups", "/var/lib/docker", "/var/lib/containers", "/var/lib/systemd",
+	} {
+		if clean == shared {
+			return fmt.Errorf("%s must not be the shared directory %s", label, shared)
+		}
+	}
+	// A one-level path below /home is a user's home directory. Dedicated
+	// application directories below it remain valid.
+	if rel, err := filepath.Rel("/home", clean); err == nil && rel != "." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != ".." {
+		if !strings.Contains(rel, string(filepath.Separator)) {
+			return fmt.Errorf("%s must not be a user home directory", label)
+		}
+	}
+	for _, forbidden := range []string{"/etc", "/proc", "/sys", "/dev", "/boot", "/var/run", "/run", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/var/lib/docker", "/var/lib/containers", "/var/lib/systemd"} {
 		if clean == forbidden || pathContains(forbidden, clean) {
 			return fmt.Errorf("%s must not be inside %s", label, forbidden)
 		}
 	}
 	return nil
+}
+
+// canonicalHostPath resolves symlinks in the longest existing prefix so a
+// not-yet-created directory cannot hide a sensitive target behind a link.
+func canonicalHostPath(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		abs = filepath.Clean(dir)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+			return filepath.Join(append([]string{resolved}, tail...)...)
+		}
+		cur = parent
+	}
+	return abs
 }
 
 func pathContains(parent, child string) bool {
@@ -224,4 +424,41 @@ func pathContains(parent, child string) bool {
 		return false
 	}
 	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
+}
+
+func restrictDir(dir, dataDir string, mode os.FileMode) error {
+	clean := filepath.Clean(dir)
+	for _, shared := range []string{string(filepath.Separator), "/tmp", "/var/tmp", "/home", "/root", "/opt", "/var", os.TempDir()} {
+		if clean == filepath.Clean(shared) {
+			return nil
+		}
+	}
+	info, err := os.Lstat(clean)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to chmod symbolic link %s", clean)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", clean)
+	}
+	// Only tighten directories owned by this application. Shared directories
+	// outside the data root are left untouched; they must already be private.
+	if pathContains(canonicalHostPath(dataDir), canonicalHostPath(clean)) {
+		return os.Chmod(clean, mode)
+	}
+	// Local mode intentionally gives the sandbox group access to its workspace
+	// and runtime directories even when they live outside the data root. A
+	// custom database directory is kept private regardless of location.
+	if mode&0o070 != 0 || mode == 0o700 {
+		return os.Chmod(clean, mode)
+	}
+	if info.Mode().Perm()&0o027 != 0 {
+		return fmt.Errorf("directory %s is outside the data dir and is group-writable or world-accessible; move it under the data dir or set mode 0750", clean)
+	}
+	return nil
 }

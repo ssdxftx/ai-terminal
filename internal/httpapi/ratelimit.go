@@ -13,12 +13,13 @@ type loginEntry struct {
 
 // loginLimiter tracks failed login attempts per key (IP + username).
 type loginLimiter struct {
-	mu      sync.Mutex
-	entries map[string]*loginEntry
-	max     int
-	window  time.Duration
-	block   time.Duration
-	now     func() time.Time
+	mu         sync.Mutex
+	entries    map[string]*loginEntry
+	max        int
+	maxEntries int
+	window     time.Duration
+	block      time.Duration
+	now        func() time.Time
 }
 
 func newLoginLimiter(max int, window, block time.Duration) *loginLimiter {
@@ -32,11 +33,12 @@ func newLoginLimiter(max int, window, block time.Duration) *loginLimiter {
 		block = 15 * time.Minute
 	}
 	return &loginLimiter{
-		entries: make(map[string]*loginEntry),
-		max:     max,
-		window:  window,
-		block:   block,
-		now:     time.Now,
+		entries:    make(map[string]*loginEntry),
+		max:        max,
+		maxEntries: 10000,
+		window:     window,
+		block:      block,
+		now:        time.Now,
 	}
 }
 
@@ -62,6 +64,9 @@ func (l *loginLimiter) fail(key string) {
 	now := l.now()
 	e, ok := l.entries[key]
 	if !ok {
+		if len(l.entries) >= l.maxEntries {
+			l.evictOldestLocked(now)
+		}
 		e = &loginEntry{firstFailure: now}
 		l.entries[key] = e
 	}
@@ -73,6 +78,34 @@ func (l *loginLimiter) fail(key string) {
 	e.failures++
 	if e.failures >= l.max {
 		e.blockedUntil = now.Add(l.block)
+	}
+}
+
+func (l *loginLimiter) evictOldestLocked(now time.Time) {
+	const sampleSize = 64
+	var candidate string
+	var candidateBlocked bool
+	var candidateTime time.Time
+	sampled := 0
+	for k, e := range l.entries {
+		blocked := e.blockedUntil.After(now)
+		better := candidate == ""
+		if !better && candidateBlocked && !blocked {
+			better = true
+		}
+		if (blocked == candidateBlocked) && e.firstFailure.Before(candidateTime) {
+			better = true
+		}
+		if better {
+			candidate, candidateBlocked, candidateTime = k, blocked, e.firstFailure
+		}
+		sampled++
+		if sampled >= sampleSize {
+			break
+		}
+	}
+	if candidate != "" {
+		delete(l.entries, candidate)
 	}
 }
 

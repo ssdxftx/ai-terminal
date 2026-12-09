@@ -56,6 +56,29 @@ func (s *Store) CreateKey(userID int64, name, prefix, hash string, perms int64) 
 	return &MCPKey{ID: id, UserID: userID, Name: name, KeyPrefix: prefix, KeyHash: hash, Permissions: perms, Enabled: true, CreatedAt: now}, nil
 }
 
+// CreateKeyLimited inserts a key only when the user still has room. The count
+// and insert run in one statement so concurrent processes cannot exceed the
+// limit.
+func (s *Store) CreateKeyLimited(userID int64, name, prefix, hash string, perms int64, maxKeys int) (*MCPKey, bool, error) {
+	now := time.Now().Unix()
+	res, err := s.db.Exec(`INSERT INTO mcp_keys(user_id, name, key_prefix, key_hash, permissions, enabled, created_at)
+		SELECT ?,?,?,?,?,1,?
+		WHERE (SELECT COUNT(*) FROM mcp_keys WHERE user_id = ?) < ?`,
+		userID, name, prefix, hash, perms, now, userID, maxKeys)
+	if err != nil {
+		return nil, false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return nil, false, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, false, err
+	}
+	return &MCPKey{ID: id, UserID: userID, Name: name, KeyPrefix: prefix, KeyHash: hash, Permissions: perms, Enabled: true, CreatedAt: now}, true, nil
+}
+
 // ListKeysByUser lists keys owned by a user.
 func (s *Store) ListKeysByUser(userID int64) ([]*MCPKey, error) {
 	rows, err := s.db.Query(`SELECT `+keyColumns+` FROM mcp_keys WHERE user_id = ? ORDER BY id`, userID)
@@ -64,6 +87,13 @@ func (s *Store) ListKeysByUser(userID int64) ([]*MCPKey, error) {
 	}
 	defer rows.Close()
 	return collectKeys(rows)
+}
+
+// CountKeysByUser reports how many keys a user owns.
+func (s *Store) CountKeysByUser(userID int64) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM mcp_keys WHERE user_id = ?`, userID).Scan(&n)
+	return n, err
 }
 
 // ListAllKeys lists every key (admin view).
@@ -136,4 +166,42 @@ func (s *Store) DeleteKey(id int64) error {
 func (s *Store) TouchKeyUsed(id int64) error {
 	_, err := s.db.Exec(`UPDATE mcp_keys SET last_used_at = ? WHERE id = ?`, time.Now().Unix(), id)
 	return err
+}
+
+// UpdateKeyAtomic applies name, permission and enabled changes in one transaction.
+func (s *Store) UpdateKeyAtomic(id int64, name *string, perms *int64, enabled *bool) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if name != nil {
+		if _, err := tx.Exec(`UPDATE mcp_keys SET name = ? WHERE id = ?`, *name, id); err != nil {
+			return err
+		}
+	}
+	if perms != nil {
+		if _, err := tx.Exec(`UPDATE mcp_keys SET permissions = ? WHERE id = ?`, *perms, id); err != nil {
+			return err
+		}
+	}
+	if enabled != nil {
+		v := 0
+		if *enabled {
+			v = 1
+		}
+		if _, err := tx.Exec(`UPDATE mcp_keys SET enabled = ? WHERE id = ?`, v, id); err != nil {
+			return err
+		}
+	}
+	// RowsAffected is zero when the new values equal the old ones, so verify
+	// existence explicitly to report a concurrently deleted key.
+	var one int
+	if err := tx.QueryRow(`SELECT 1 FROM mcp_keys WHERE id = ?`, id).Scan(&one); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	return tx.Commit()
 }

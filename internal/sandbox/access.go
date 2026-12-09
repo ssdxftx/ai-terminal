@@ -52,19 +52,24 @@ func (m *Manager) ValidateAccessPolicy(maxTTL time.Duration) error {
 	return nil
 }
 
+// AccessPolicyValues returns the settings map for an access policy.
+func AccessPolicyValues(enabled bool, maxTTL time.Duration) map[string]string {
+	v := "false"
+	if enabled {
+		v = "true"
+	}
+	return map[string]string{
+		accessEnabledKey: v,
+		accessMaxTTLKey:  maxTTL.String(),
+	}
+}
+
 // SetAccessPolicy persists the administrator's temporary-access policy.
 func (m *Manager) SetAccessPolicy(enabled bool, maxTTL time.Duration) error {
 	if err := m.ValidateAccessPolicy(maxTTL); err != nil {
 		return err
 	}
-	v := "false"
-	if enabled {
-		v = "true"
-	}
-	if err := m.store.SetSetting(accessEnabledKey, v); err != nil {
-		return err
-	}
-	return m.store.SetSetting(accessMaxTTLKey, maxTTL.String())
+	return m.store.SetSettings(AccessPolicyValues(enabled, maxTTL))
 }
 
 // ClampAccessTTL applies the administrator policy to a requested link TTL.

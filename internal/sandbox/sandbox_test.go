@@ -1,7 +1,12 @@
 package sandbox
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,6 +48,12 @@ func TestParseMemory(t *testing.T) {
 	if _, err := parseMemory("bogus"); err == nil {
 		t.Error("expected error for bogus memory")
 	}
+	if _, err := parseMemory("128g"); err == nil {
+		t.Error("expected error for oversized memory")
+	}
+	if _, err := parseMemory("1e100g"); err == nil {
+		t.Error("expected error for overflowing memory")
+	}
 }
 
 func TestResolveRejectsEscape(t *testing.T) {
@@ -79,7 +90,7 @@ func TestFileOps(t *testing.T) {
 	if err != nil || count != 1 {
 		t.Fatalf("edit = %d, %v", count, err)
 	}
-	entries, err := m.ListDir("dir")
+	entries, _, err := m.ListDir("dir")
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("list = %v, %v", entries, err)
 	}
@@ -157,5 +168,202 @@ func TestCleanupJobs(t *testing.T) {
 	}
 	if _, err := m.store.GetJob("new"); err != nil {
 		t.Fatalf("recent job should remain: %v", err)
+	}
+}
+
+func TestCleanupJobsKeepsRecentlyFinished(t *testing.T) {
+	m := newTestManager(t)
+	oldCreated := time.Now().Add(-10 * 24 * time.Hour).Unix()
+	recentFinish := time.Now().Add(-time.Hour).Unix()
+	if err := m.store.CreateJob("late", DefaultID, "echo late", oldCreated, db.JobOwner{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.store.FinishJob("late", 0, recentFinish); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CleanupJobs(7 * 24 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.store.GetJob("late"); err != nil {
+		t.Fatalf("recently finished job should remain: %v", err)
+	}
+}
+
+func TestCleanupJobsKeepsRunning(t *testing.T) {
+	m := newTestManager(t)
+	oldCreated := time.Now().Add(-10 * 24 * time.Hour).Unix()
+	if err := m.store.CreateJob("long", DefaultID, "sleep 100", oldCreated, db.JobOwner{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CleanupJobs(7 * 24 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	job, err := m.store.GetJob("long")
+	if err != nil {
+		t.Fatalf("running job should remain: %v", err)
+	}
+	if job.Status != "running" {
+		t.Fatalf("status = %q, want running", job.Status)
+	}
+}
+
+func TestCleanupArchivesIgnoresNonRegular(t *testing.T) {
+	m := newTestManager(t)
+	root, err := m.openRuntimeRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	dir := filepath.Join(m.runtimeRootDir(), "transfers")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 40; i++ {
+		name := filepath.Join(dir, fmt.Sprintf("archive-%03d.tar.gz", i))
+		if err := os.WriteFile(name, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mt := time.Now().Add(-time.Duration(i) * time.Minute)
+		if err := os.Chtimes(name, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fifo := filepath.Join(dir, "pipe.tar.gz")
+	mkfifo(t, fifo)
+	oldTime := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(fifo, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	m.cleanupArchives(root)
+	if _, err := os.Lstat(fifo); err != nil {
+		t.Fatalf("non-regular archive should remain: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	regular := 0
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tar.gz") && e.Type().IsRegular() {
+			regular++
+		}
+	}
+	if regular != maxArchiveCount {
+		t.Fatalf("regular archives = %d, want %d", regular, maxArchiveCount)
+	}
+}
+
+func TestWipeWorkspaceKeepsSymlinkTarget(t *testing.T) {
+	m := newTestManager(t)
+	outside := t.TempDir()
+	sentinel := filepath.Join(outside, "sentinel")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(m.cfg.SandboxWorkspace, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := wipeWorkspace(context.Background(), m.cfg.SandboxWorkspace); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("symlink target was modified: %v", err)
+	}
+}
+
+func TestOpenWorkspaceRejectsSymlinkRoot(t *testing.T) {
+	m := newTestManager(t)
+	real := t.TempDir()
+	link := filepath.Join(t.TempDir(), "workspace-link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	m.cfg.SandboxWorkspace = link
+	if err := m.WriteFile("a.txt", "x"); err == nil {
+		t.Fatal("expected symlink workspace root to be rejected")
+	}
+}
+
+func TestWorkspaceQuotaRejectsOversizedWrite(t *testing.T) {
+	m := newTestManager(t)
+	m.cfg.WorkspaceQuota = 10
+	if err := m.WriteFile("a.txt", "12345678"); err != nil {
+		t.Fatalf("initial write: %v", err)
+	}
+	if _, err := m.WriteFileFrom("b.txt", strings.NewReader("12345"), 5); err == nil {
+		t.Fatal("expected workspace quota error")
+	}
+	if _, err := m.EditFile("a.txt", "1", "1234", true); err == nil {
+		t.Fatal("expected workspace quota error from edit")
+	}
+	if got, _, _, err := m.ReadFile("a.txt", 100); err != nil || got != "12345678" {
+		t.Fatalf("file changed after rejected edit: %q, %v", got, err)
+	}
+}
+
+func TestWorkspaceQuotaCacheInvalidatedByDelete(t *testing.T) {
+	m := newTestManager(t)
+	m.cfg.WorkspaceQuota = 10
+	if err := m.WriteFile("a.txt", "12345678"); err != nil {
+		t.Fatalf("initial write: %v", err)
+	}
+	if err := m.Delete("a.txt"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := m.WriteFile("b.txt", "12345678"); err != nil {
+		t.Fatalf("write after delete should see freed quota: %v", err)
+	}
+}
+
+func TestKillJobWithoutPIDKeepsRunning(t *testing.T) {
+	m := newTestManager(t)
+	id := "job1"
+	if err := m.store.CreateJob(id, DefaultID, "sleep 60", time.Now().Unix(), db.JobOwner{}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := m.store.GetJob(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.killJob(context.Background(), id, job); err == nil {
+		t.Fatal("expected error when pid is unavailable")
+	}
+	got, err := m.store.GetJob(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "running" {
+		t.Fatalf("status = %q, want running", got.Status)
+	}
+}
+
+func TestParsePIDGeneration(t *testing.T) {
+	pid, gen, err := parsePIDGeneration("123 abc")
+	if err != nil || pid != 123 || gen != "abc" {
+		t.Fatalf("parse = %d %q %v", pid, gen, err)
+	}
+	pid, gen, err = parsePIDGeneration("456")
+	if err != nil || pid != 456 || gen != "" {
+		t.Fatalf("legacy parse = %d %q %v", pid, gen, err)
+	}
+	for _, raw := range []string{"", "0", "-1", "abc", "1 2 3"} {
+		if _, _, err := parsePIDGeneration(raw); err == nil {
+			t.Fatalf("parsePIDGeneration(%q) succeeded", raw)
+		}
+	}
+}
+
+func TestDeleteContextHonorsCancellation(t *testing.T) {
+	m := newTestManager(t)
+	if err := m.WriteFile("dir/a.txt", "x"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := m.DeleteContext(ctx, "dir"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if _, _, _, err := m.ReadFile("dir/a.txt", 10); err != nil {
+		t.Fatalf("file should remain: %v", err)
 	}
 }

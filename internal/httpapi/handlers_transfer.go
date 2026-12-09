@@ -10,11 +10,63 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ssdxftx/ai-terminal/internal/sandbox"
 )
 
-const maxUploadBytes = 200 << 20
+const (
+	maxUploadBytes      = 200 << 20
+	transferIdleTimeout = 5 * time.Minute
+)
+
+// idleResponseWriter extends the write deadline every time progress is made, so
+// a slow but active transfer is not cut off by a fixed absolute deadline.
+type idleResponseWriter struct {
+	http.ResponseWriter
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+func (i *idleResponseWriter) Write(p []byte) (int, error) {
+	_ = i.rc.SetWriteDeadline(time.Now().Add(i.timeout))
+	return i.ResponseWriter.Write(p)
+}
+
+func (i *idleResponseWriter) Flush() {
+	_ = i.rc.SetWriteDeadline(time.Now().Add(i.timeout))
+	if f, ok := i.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (i *idleResponseWriter) Unwrap() http.ResponseWriter { return i.ResponseWriter }
+
+type idleReadSeeker struct {
+	rs      io.ReadSeeker
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+func (i *idleReadSeeker) Read(p []byte) (int, error) {
+	_ = i.rc.SetReadDeadline(time.Now().Add(i.timeout))
+	return i.rs.Read(p)
+}
+
+func (i *idleReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	return i.rs.Seek(offset, whence)
+}
+
+type idleReader struct {
+	r       io.Reader
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+func (i *idleReader) Read(p []byte) (int, error) {
+	_ = i.rc.SetReadDeadline(time.Now().Add(i.timeout))
+	return i.r.Read(p)
+}
 
 func contentDisposition(kind, name string) string {
 	if v := mime.FormatMediaType(kind, map[string]string{"filename": name}); v != "" {
@@ -46,9 +98,41 @@ func (s *Server) handleTransferDownload(w http.ResponseWriter, r *http.Request) 
 	}
 	defer file.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Content-Disposition", contentDisposition("attachment", fi.Name()))
 	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
-	_, _ = io.Copy(w, file)
+	rc := http.NewResponseController(w)
+	_, _ = io.Copy(&idleResponseWriter{ResponseWriter: w, rc: rc, timeout: transferIdleTimeout}, file)
+}
+
+func (s *Server) handleTransferArchive(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	name := q.Get("path")
+	exp, err := strconv.ParseInt(q.Get("exp"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid expiry")
+		return
+	}
+	if err := s.mgr.VerifyTransfer("archive", name, exp, q.Get("sig")); err != nil {
+		writeErr(w, http.StatusForbidden, "invalid or expired signature")
+		return
+	}
+	file, fi, err := s.mgr.OpenTransfer(name)
+	if err != nil {
+		if errors.Is(err, sandbox.ErrNotExist) {
+			writeErr(w, http.StatusNotFound, "archive not found")
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	defer file.Close()
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("Content-Disposition", contentDisposition("attachment", fi.Name()))
+	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+	rc := http.NewResponseController(w)
+	_, _ = io.Copy(&idleResponseWriter{ResponseWriter: w, rc: rc, timeout: transferIdleTimeout}, file)
 }
 
 func (s *Server) handleTransferUpload(w http.ResponseWriter, r *http.Request) {
@@ -70,8 +154,14 @@ func (s *Server) handleTransferUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusTooManyRequests, "too many concurrent uploads")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
-	written, err := s.mgr.WriteFileFrom(rel, r.Body, maxUploadBytes)
+	defer r.Body.Close()
+	rc := http.NewResponseController(w)
+	src := &idleReader{
+		r:       http.MaxBytesReader(w, r.Body, maxUploadBytes),
+		rc:      rc,
+		timeout: transferIdleTimeout,
+	}
+	written, err := s.mgr.WriteFileFrom(rel, src, maxUploadBytes)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) || strings.Contains(err.Error(), "exceeds") {
@@ -146,7 +236,7 @@ func (s *Server) handleTransferPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	f, info, err := s.mgr.Open(rel)
 	if err != nil {
-		if errors.Is(err, errNotFound) {
+		if errors.Is(err, errNotFound) || errors.Is(err, sandbox.ErrNotExist) {
 			writeErr(w, http.StatusNotFound, "file not found")
 			return
 		}
@@ -156,7 +246,12 @@ func (s *Server) handleTransferPreview(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	ctype, inline := previewContentType(info.Name())
 	setPreviewHeaders(w, info.Name(), ctype, inline)
-	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+	rc := http.NewResponseController(w)
+	http.ServeContent(
+		&idleResponseWriter{ResponseWriter: w, rc: rc, timeout: transferIdleTimeout},
+		r, info.Name(), info.ModTime(),
+		&idleReadSeeker{rs: f, rc: rc, timeout: transferIdleTimeout},
+	)
 }
 
 func (s *Server) handlePreviewSiteRedirect(w http.ResponseWriter, r *http.Request) {
@@ -183,44 +278,31 @@ func (s *Server) handlePreviewSite(w http.ResponseWriter, r *http.Request) {
 	if clean == "" || strings.HasSuffix(rest, "/") {
 		clean = path.Join(clean, "index.html")
 	}
-	info, err := root.Stat(clean)
+	info, err := root.Lstat(clean)
 	if err == nil && info.IsDir() {
 		clean = path.Join(clean, "index.html")
-		info, err = root.Stat(clean)
 	}
-	if err != nil || info.IsDir() {
-		writeErr(w, http.StatusNotFound, "file not found")
-		return
-	}
-	f, err := root.Open(clean)
+	f, fi, err := sandbox.OpenRegularFile(root, clean)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "file not found")
 		return
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil || fi.IsDir() {
-		writeErr(w, http.StatusNotFound, "file not found")
-		return
-	}
 	ctype, inline := previewContentType(clean)
 	setPreviewHeaders(w, fi.Name(), ctype, inline)
-	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+	rc := http.NewResponseController(w)
+	http.ServeContent(
+		&idleResponseWriter{ResponseWriter: w, rc: rc, timeout: transferIdleTimeout},
+		r, fi.Name(), fi.ModTime(),
+		&idleReadSeeker{rs: f, rc: rc, timeout: transferIdleTimeout},
+	)
 }
 
 var errNotFound = errors.New("not found")
 
 func (s *Server) openDownload(rel string) (*os.File, os.FileInfo, error) {
-	if name := strings.TrimPrefix(rel, "@transfers/"); name != rel {
-		f, info, err := s.mgr.OpenTransfer(name)
-		if err != nil {
-			if errors.Is(err, sandbox.ErrNotExist) {
-				return nil, nil, errNotFound
-			}
-			return nil, nil, err
-		}
-		return f, info, nil
-	}
+	// Archive downloads have their own endpoint and "archive" signature. The
+	// download endpoint only serves regular workspace paths.
 	f, info, err := s.mgr.Open(rel)
 	if err != nil {
 		if errors.Is(err, sandbox.ErrNotExist) {

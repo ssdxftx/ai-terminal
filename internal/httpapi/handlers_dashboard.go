@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"time"
@@ -13,6 +14,10 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	user := userFrom(r)
 	access := sandbox.JobAccess{UserID: user.ID, Admin: user.Role == "admin"}
 	st := s.mgr.Status(ctx)
+	if user.Role != "admin" {
+		st.Workspace = ""
+		st.ContainerID = ""
+	}
 	jobs, _ := s.mgr.ListJobsFor(ctx, access, 10)
 	keys, _ := s.store.ListKeysByUser(user.ID)
 
@@ -40,7 +45,11 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	if err := s.mgr.Reset(r.Context(), body.Wipe); err != nil {
+	// Run the operation to completion even if the client disconnects; the
+	// write deadline for this endpoint is extended in setResponseDeadlines.
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 9*time.Minute)
+	defer cancel()
+	if err := s.mgr.Reset(opCtx, body.Wipe); err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -48,7 +57,7 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 	if body.Wipe {
 		detail = "wipe=true"
 	}
-	_ = s.store.AddAudit(&user.ID, nil, "sandbox_reset", detail, clientIP(r))
+	_ = s.store.AddAudit(&user.ID, nil, "sandbox_reset", detail, s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"sandbox": s.mgr.Status(r.Context())})
 }
 
@@ -60,22 +69,35 @@ func (s *Server) handleNetwork(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	if err := s.mgr.SetNetwork(r.Context(), body.Mode); err != nil {
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 9*time.Minute)
+	defer cancel()
+	s.settingsMu.Lock()
+	err := s.mgr.SetNetwork(opCtx, body.Mode)
+	s.settingsMu.Unlock()
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_ = s.store.AddAudit(&user.ID, nil, "sandbox_network", body.Mode, clientIP(r))
+	_ = s.store.AddAudit(&user.ID, nil, "sandbox_network", body.Mode, s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"sandbox": s.mgr.Status(r.Context())})
 }
 
 func (s *Server) handleJobsCleanup(w http.ResponseWriter, r *http.Request) {
 	user := userFrom(r)
-	removed, err := s.mgr.CleanupJobs(7 * 24 * time.Hour)
+	var (
+		removed int
+		err     error
+	)
+	if user.Role == "admin" {
+		removed, err = s.mgr.CleanupJobs(7 * 24 * time.Hour)
+	} else {
+		removed, err = s.mgr.CleanupJobsForUser(user.ID, 7*24*time.Hour)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.store.AddAudit(&user.ID, nil, "jobs_cleanup", fmt.Sprintf("removed=%d", removed), clientIP(r))
+	_ = s.store.AddAudit(&user.ID, nil, "jobs_cleanup", fmt.Sprintf("removed=%d", removed), s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"removed": removed})
 }
 

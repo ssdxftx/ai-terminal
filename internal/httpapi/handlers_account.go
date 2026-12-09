@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/ssdxftx/ai-terminal/internal/auth"
 )
@@ -28,20 +29,19 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "hash failed")
 		return
 	}
-	if err := s.store.SetPassword(user.ID, hash); err != nil {
-		writeErr(w, http.StatusInternalServerError, "database error")
-		return
-	}
-	// Invalidate every existing session, then keep this device signed in.
-	if err := s.store.DeleteUserSessions(user.ID); err != nil {
-		writeErr(w, http.StatusInternalServerError, "database error")
-		return
-	}
-	if err := s.issueSession(w, user.ID); err != nil {
+	token, tokenHash, err := auth.NewSessionToken()
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "session failed")
 		return
 	}
-	_ = s.store.AddAudit(&user.ID, nil, "password_change", "", clientIP(r))
+	// Replace the password and rotate sessions in one transaction so a failed
+	// step cannot leave the old sessions usable.
+	if err := s.store.ChangePasswordAtomic(user.ID, hash, tokenHash, time.Now().Add(s.cfg.SessionTTL).Unix()); err != nil {
+		writeErr(w, http.StatusInternalServerError, "database error")
+		return
+	}
+	s.setSessionCookie(w, token)
+	_ = s.store.AddAudit(&user.ID, nil, "password_change", "", s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -52,6 +52,6 @@ func (s *Server) handleLogoutAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.clearSessionCookie(w)
-	_ = s.store.AddAudit(&user.ID, nil, "logout_all", "", clientIP(r))
+	_ = s.store.AddAudit(&user.ID, nil, "logout_all", "", s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

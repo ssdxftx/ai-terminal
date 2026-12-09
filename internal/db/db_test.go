@@ -102,6 +102,14 @@ func TestKeys(t *testing.T) {
 	}
 }
 
+func TestUpdateKeyAtomicMissing(t *testing.T) {
+	s := openTest(t)
+	name := "renamed"
+	if err := s.UpdateKeyAtomic(999, &name, nil, nil); err != ErrNotFound {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+}
+
 func TestSettings(t *testing.T) {
 	s := openTest(t)
 	if v, err := s.GetSetting("missing", "def"); err != nil || v != "def" {
@@ -144,5 +152,88 @@ func TestJobsAndAudit(t *testing.T) {
 	logs, err := s.ListAudit(10, 0)
 	if err != nil || len(logs) != 1 || logs[0].Action != "login" {
 		t.Fatalf("logs = %v, %v", logs, err)
+	}
+}
+
+func TestCountRunningJobsForUser(t *testing.T) {
+	s := openTest(t)
+	uid := int64(7)
+	owner := JobOwner{UserID: &uid}
+	if err := s.CreateJob("run-a", "default", "sleep 1", 100, owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateJob("run-b", "default", "sleep 2", 101, owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishJob("run-b", 0, 102); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.CountRunningJobsForUser(uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("running jobs = %d, want 1", n)
+	}
+	all, err := s.CountJobsForUser(uid)
+	if err != nil || all != 2 {
+		t.Fatalf("all jobs = %d, %v, want 2", all, err)
+	}
+}
+
+func TestListAuditBeforeKeyset(t *testing.T) {
+	s := openTest(t)
+	if err := s.AddAudit(nil, nil, "first", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddAudit(nil, nil, "second", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	all, err := s.ListAudit(10, 0)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("audit = %v, %v", all, err)
+	}
+	older, err := s.ListAuditBefore(all[0].ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(older) != 1 || older[0].ID >= all[0].ID {
+		t.Fatalf("older = %+v", older)
+	}
+}
+
+func TestCreateJobLimited(t *testing.T) {
+	s := openTest(t)
+	uid := int64(9)
+	owner := JobOwner{UserID: &uid}
+	ok, err := s.CreateJobLimited("limited-a", "default", "sleep", 100, owner, 1, 10)
+	if err != nil || !ok {
+		t.Fatalf("first insert: ok=%v err=%v", ok, err)
+	}
+	ok, err = s.CreateJobLimited("limited-b", "default", "sleep", 101, owner, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("second insert should have been rejected")
+	}
+}
+
+func TestCreateKeyLimited(t *testing.T) {
+	s := openTest(t)
+	user, err := s.CreateUser("key-owner", "hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, ok, err := s.CreateKeyLimited(user.ID, "one", "prefix-1", "hash-1", 0, 1)
+	if err != nil || !ok || key == nil {
+		t.Fatalf("first key: key=%+v ok=%v err=%v", key, ok, err)
+	}
+	key, ok, err = s.CreateKeyLimited(user.ID, "two", "prefix-2", "hash-2", 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok || key != nil {
+		t.Fatalf("second key should have been rejected: %+v %v", key, ok)
 	}
 }

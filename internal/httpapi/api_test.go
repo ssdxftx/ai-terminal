@@ -54,7 +54,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("db: %v", err)
 	}
 	mgr := sandbox.New(cfg, store)
-	mcpSrv := mcp.New(mgr, store, "")
+	mcpSrv := mcp.New(mgr, store, "", nil)
 	api := New(cfg, store, mgr, mcpSrv)
 	srv := httptest.NewServer(api.Handler())
 	jar, _ := cookiejar.New(nil)
@@ -108,6 +108,24 @@ func (e *testEnv) do(t *testing.T, method, path string, body any, out any) *http
 		}
 	}
 	return resp
+}
+
+func TestRegisterFirstUserRequiresBootstrapToken(t *testing.T) {
+	env := newTestEnv(t)
+	env.cfg.BootstrapToken = "setup-secret"
+	resp := env.do(t, "POST", "/api/register", map[string]string{"username": "admin", "password": "password123"}, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status without token = %d", resp.StatusCode)
+	}
+	var reg struct {
+		User userView `json:"user"`
+	}
+	resp = env.do(t, "POST", "/api/register", map[string]string{
+		"username": "admin", "password": "password123", "bootstrap_token": "setup-secret",
+	}, &reg)
+	if resp.StatusCode != http.StatusCreated || reg.User.Role != "admin" {
+		t.Fatalf("status with token = %d, user = %+v", resp.StatusCode, reg.User)
+	}
 }
 
 func TestRegisterFirstUserIsAdmin(t *testing.T) {
@@ -415,5 +433,22 @@ func TestAdminResetPassword(t *testing.T) {
 	env.do(t, "POST", "/api/logout", nil, nil)
 	if resp := env.do(t, "POST", "/api/login", map[string]string{"username": "bob", "password": "resetpass123"}, nil); resp.StatusCode != http.StatusOK {
 		t.Fatalf("bob login with reset password = %d", resp.StatusCode)
+	}
+}
+
+func TestDashboardHidesHostFieldsFromNonAdmin(t *testing.T) {
+	env := newTestEnv(t)
+	env.do(t, "POST", "/api/register", map[string]string{"username": "admin", "password": "password123"}, nil)
+	env.do(t, "POST", "/api/register", map[string]string{"username": "bob", "password": "password123"}, nil)
+	var out map[string]any
+	if resp := env.do(t, "GET", "/api/dashboard", nil, &out); resp.StatusCode != http.StatusOK {
+		t.Fatalf("dashboard status = %d", resp.StatusCode)
+	}
+	sandbox, _ := out["sandbox"].(map[string]any)
+	if _, ok := sandbox["workspace"]; ok {
+		t.Fatal("non-admin dashboard leaked workspace path")
+	}
+	if _, ok := sandbox["container_id"]; ok {
+		t.Fatal("non-admin dashboard leaked container id")
 	}
 }

@@ -18,6 +18,17 @@ func (s *Store) GetSetting(key, def string) (string, error) {
 	return v, nil
 }
 
+// GetOrCreateSetting inserts def when the key is absent and returns the stored
+// value. The insert uses ON CONFLICT DO NOTHING so concurrent processes agree
+// on one value.
+func (s *Store) GetOrCreateSetting(key, def string) (string, error) {
+	if _, err := s.db.Exec(`INSERT INTO settings(key, value) VALUES(?,?)
+		ON CONFLICT(key) DO NOTHING`, key, def); err != nil {
+		return "", err
+	}
+	return s.GetSetting(key, def)
+}
+
 // SetSetting upserts a setting value.
 func (s *Store) SetSetting(key, value string) error {
 	_, err := s.db.Exec(`INSERT INTO settings(key, value) VALUES(?,?)
@@ -41,4 +52,20 @@ func (s *Store) AllSettings() (map[string]string, error) {
 		out[k] = v
 	}
 	return out, rows.Err()
+}
+
+// SetSettings writes multiple settings in one transaction.
+func (s *Store) SetSettings(values map[string]string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for key, value := range values {
+		if _, err := tx.Exec(`INSERT INTO settings(key, value) VALUES(?,?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

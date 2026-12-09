@@ -10,6 +10,11 @@ import (
 	"github.com/ssdxftx/ai-terminal/internal/perm"
 )
 
+const (
+	maxKeysPerUser = 20
+	maxKeyNameLen  = 64
+)
+
 type keyView struct {
 	ID             int64    `json:"id"`
 	UserID         int64    `json:"user_id"`
@@ -67,6 +72,19 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "default"
 	}
+	if len(name) > maxKeyNameLen {
+		writeErr(w, http.StatusBadRequest, "key name is too long")
+		return
+	}
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	if n, err := s.store.CountKeysByUser(user.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "database error")
+		return
+	} else if n >= maxKeysPerUser {
+		writeErr(w, http.StatusTooManyRequests, "too many API keys")
+		return
+	}
 	mask := perm.MaskFromKeys(body.Permissions)
 	if user.Role != "admin" && perm.Has(mask, perm.ContainerReset) {
 		writeErr(w, http.StatusForbidden, "container_reset is restricted to administrators")
@@ -77,12 +95,16 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "key generation failed")
 		return
 	}
-	key, err := s.store.CreateKey(user.ID, name, prefix, hash, mask)
+	key, created, err := s.store.CreateKeyLimited(user.ID, name, prefix, hash, mask, maxKeysPerUser)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "database error")
 		return
 	}
-	_ = s.store.AddAudit(&user.ID, &key.ID, "key_create", name, clientIP(r))
+	if !created {
+		writeErr(w, http.StatusTooManyRequests, "too many API keys")
+		return
+	}
+	_ = s.store.AddAudit(&user.ID, &key.ID, "key_create", name, s.clientIP(r))
 	writeJSON(w, http.StatusCreated, map[string]any{"key": toKeyView(key), "secret": plain})
 }
 
@@ -110,38 +132,45 @@ func (s *Server) handleUpdateKey(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	var name *string
 	if body.Name != nil {
-		key.Name = strings.TrimSpace(*body.Name)
-		if key.Name == "" {
-			key.Name = "default"
+		v := strings.TrimSpace(*body.Name)
+		if v == "" {
+			v = "default"
 		}
-		// Name updates are persisted through permissions/enabled writes below;
-		// store name via a dedicated update.
-		if err := s.store.UpdateKeyName(id, key.Name); err != nil {
-			writeErr(w, http.StatusInternalServerError, "database error")
+		if len(v) > maxKeyNameLen {
+			writeErr(w, http.StatusBadRequest, "key name is too long")
 			return
 		}
+		name = &v
 	}
+	var mask *int64
 	if body.Permissions != nil {
-		mask := perm.MaskFromKeys(*body.Permissions)
-		if user.Role != "admin" && perm.Has(mask, perm.ContainerReset) {
+		v := perm.MaskFromKeys(*body.Permissions)
+		if user.Role != "admin" && perm.Has(v, perm.ContainerReset) {
 			writeErr(w, http.StatusForbidden, "container_reset is restricted to administrators")
 			return
 		}
-		key.Permissions = mask
-		if err := s.store.UpdateKeyPermissions(id, key.Permissions); err != nil {
-			writeErr(w, http.StatusInternalServerError, "database error")
+		mask = &v
+	}
+	if err := s.store.UpdateKeyAtomic(id, name, mask, body.Enabled); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "key not found")
 			return
 		}
+		writeErr(w, http.StatusInternalServerError, "database error")
+		return
+	}
+	if name != nil {
+		key.Name = *name
+	}
+	if mask != nil {
+		key.Permissions = *mask
 	}
 	if body.Enabled != nil {
 		key.Enabled = *body.Enabled
-		if err := s.store.SetKeyEnabled(id, *body.Enabled); err != nil {
-			writeErr(w, http.StatusInternalServerError, "database error")
-			return
-		}
 	}
-	_ = s.store.AddAudit(&user.ID, &key.ID, "key_update", key.Name, clientIP(r))
+	_ = s.store.AddAudit(&user.ID, &key.ID, "key_update", key.Name, s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"key": toKeyView(key)})
 }
 
@@ -172,7 +201,7 @@ func (s *Server) handleRotateKey(w http.ResponseWriter, r *http.Request) {
 	}
 	key.KeyPrefix = prefix
 	key.KeyHash = hash
-	_ = s.store.AddAudit(&user.ID, &key.ID, "key_rotate", key.Name, clientIP(r))
+	_ = s.store.AddAudit(&user.ID, &key.ID, "key_rotate", key.Name, s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"key": toKeyView(key), "secret": plain})
 }
 
@@ -200,6 +229,6 @@ func (s *Server) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "database error")
 		return
 	}
-	_ = s.store.AddAudit(&user.ID, &id, "key_delete", key.Name, clientIP(r))
+	_ = s.store.AddAudit(&user.ID, &id, "key_delete", key.Name, s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -1,18 +1,28 @@
 package sandbox
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+)
+
+const (
+	maxWorkspaceScanEntries = 200000
+	workspaceUsageCacheTTL  = 5 * time.Second
 )
 
 var (
 	ErrPathEscape = errors.New("path escapes the workspace")
 	ErrIsDir      = errors.New("path is a directory")
 	ErrNotExist   = errors.New("file does not exist")
+	ErrNotRegular = errors.New("path is not a regular file")
+	ErrFileTooBig = errors.New("file exceeds the size limit")
 )
 
 // FileEntry describes a workspace entry.
@@ -59,35 +69,33 @@ func (m *Manager) relOf(abs string) string {
 	return "/" + filepath.ToSlash(rel)
 }
 
-// ListDir lists a workspace directory, capped at maxDirEntries entries.
-func (m *Manager) ListDir(rel string) ([]FileEntry, error) {
+// ListDir lists a workspace directory, capped at maxDirEntries entries. The
+// boolean reports whether the listing was truncated.
+func (m *Manager) ListDir(rel string) ([]FileEntry, bool, error) {
 	name, err := normalizeRel(rel)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	root, err := m.openWorkspaceRoot()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer root.Close()
-	dir, err := root.Open(name)
+	dir, err := openDirFile(root, name)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, ErrNotExist
+			return nil, false, ErrNotExist
 		}
-		return nil, err
+		return nil, false, err
 	}
 	defer dir.Close()
 	entries, err := dir.ReadDir(maxDirEntries + 1)
 	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
+		return nil, false, err
 	}
-	if len(entries) > maxDirEntries {
+	truncated := len(entries) > maxDirEntries
+	if truncated {
 		entries = entries[:maxDirEntries]
-	}
-	abs, err := m.Resolve(rel)
-	if err != nil {
-		return nil, err
 	}
 	out := make([]FileEntry, 0, len(entries))
 	for _, e := range entries {
@@ -95,17 +103,27 @@ func (m *Manager) ListDir(rel string) ([]FileEntry, error) {
 		if err != nil {
 			continue
 		}
-		full := filepath.Join(abs, e.Name())
+		// Follow symlinked directories that stay inside the workspace so the
+		// listing matches openDirFile, which permits entering them.
+		if info.Mode()&os.ModeSymlink != 0 {
+			if target, terr := root.Stat(filepath.Join(name, e.Name())); terr == nil {
+				info = target
+			}
+		}
+		entryPath := "/" + e.Name()
+		if name != "." {
+			entryPath = "/" + filepath.ToSlash(name) + "/" + e.Name()
+		}
 		out = append(out, FileEntry{
 			Name:    e.Name(),
-			Path:    m.relOf(full),
-			IsDir:   e.IsDir(),
+			Path:    entryPath,
+			IsDir:   info.IsDir(),
 			Size:    info.Size(),
 			Mode:    info.Mode().String(),
 			ModTime: info.ModTime().Unix(),
 		})
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
 // ReadFile reads a workspace file, returning at most maxBytes.
@@ -121,7 +139,14 @@ func (m *Manager) ReadFile(rel string, maxBytes int64) (string, bool, int64, err
 		return "", false, 0, err
 	}
 	defer f.Close()
-	buf := make([]byte, maxBytes)
+	readSize := maxBytes
+	if info.Size() < readSize {
+		readSize = info.Size()
+	}
+	if readSize < 0 {
+		readSize = 0
+	}
+	buf := make([]byte, readSize)
 	n, err := io.ReadFull(f, buf)
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return "", false, info.Size(), err
@@ -147,6 +172,113 @@ func (m *Manager) WriteFileFrom(rel string, src io.Reader, maxBytes int64) (int6
 	return m.writeFileAtomic(rel, src, maxBytes)
 }
 
+// WorkspaceUsage returns the total size of regular files in the workspace.
+func (m *Manager) WorkspaceUsage(ctx context.Context) (int64, error) {
+	root, err := m.openWorkspaceRoot()
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	var total int64
+	entries := 0
+	err = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		entries++
+		if entries > maxWorkspaceScanEntries {
+			return errors.New("workspace contains too many entries to measure")
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total, err
+}
+
+// cachedWorkspaceUsage amortizes the full workspace walk across a burst of
+// writes. API writes adjust the cached total by their exact delta; changes made
+// by commands are picked up when the short TTL expires.
+func (m *Manager) cachedWorkspaceUsage(ctx context.Context) (int64, error) {
+	m.quotaScanMu.Lock()
+	defer m.quotaScanMu.Unlock()
+	m.quotaMu.Lock()
+	if m.quotaValid && time.Since(m.quotaAt) < workspaceUsageCacheTTL {
+		used := m.quotaUsage
+		m.quotaMu.Unlock()
+		return used, nil
+	}
+	m.quotaMu.Unlock()
+	used, err := m.WorkspaceUsage(ctx)
+	if err != nil {
+		return 0, err
+	}
+	m.quotaMu.Lock()
+	m.quotaUsage = used
+	m.quotaAt = time.Now()
+	m.quotaValid = true
+	m.quotaMu.Unlock()
+	return used, nil
+}
+
+func (m *Manager) adjustWorkspaceUsage(delta int64) {
+	if delta == 0 {
+		return
+	}
+	m.quotaMu.Lock()
+	if m.quotaValid {
+		m.quotaUsage += delta
+		if m.quotaUsage < 0 {
+			m.quotaUsage = 0
+		}
+	}
+	m.quotaMu.Unlock()
+}
+
+func (m *Manager) invalidateWorkspaceUsage() {
+	m.quotaScanMu.Lock()
+	m.quotaMu.Lock()
+	m.quotaValid = false
+	m.quotaMu.Unlock()
+	m.quotaScanMu.Unlock()
+}
+
+// UploadAllowance returns how many bytes an upload to rel may still write.
+func (m *Manager) UploadAllowance(ctx context.Context, rel string) (int64, error) {
+	if m.cfg.WorkspaceQuota <= 0 {
+		return 1 << 62, nil
+	}
+	used, err := m.cachedWorkspaceUsage(ctx)
+	if err != nil {
+		return 0, err
+	}
+	name, err := normalizeRel(rel)
+	if err == nil {
+		if root, rerr := m.openWorkspaceRoot(); rerr == nil {
+			if st, serr := root.Lstat(name); serr == nil && st.Mode().IsRegular() {
+				used -= st.Size()
+			}
+			_ = root.Close()
+		}
+	}
+	remaining := m.cfg.WorkspaceQuota - used
+	if remaining < 0 {
+		return 0, nil
+	}
+	return remaining, nil
+}
+
 // EditFile replaces text in a file. When replaceAll is false, old must be unique.
 func (m *Manager) EditFile(rel, old, replacement string, replaceAll bool) (int, error) {
 	if old == "" {
@@ -160,27 +292,25 @@ func (m *Manager) EditFile(rel, old, replacement string, replaceAll bool) (int, 
 	if err != nil {
 		return 0, err
 	}
-	info, err := root.Stat(name)
+	defer root.Close()
+	f, info, err := openRegularFile(root, name, os.O_RDONLY)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, ErrNotExist
 		}
 		return 0, err
 	}
-	if info.IsDir() {
-		return 0, ErrIsDir
-	}
+	defer f.Close()
 	if info.Size() > maxEditBytes {
 		return 0, fmt.Errorf("file exceeds %d bytes; use fs_write or split the edit", maxEditBytes)
 	}
-	data, err := root.ReadFile(name)
+	data, err := io.ReadAll(io.LimitReader(f, maxEditBytes+1))
 	if err != nil {
-		if os.IsNotExist(err) {
-			return 0, ErrNotExist
-		}
 		return 0, err
 	}
-	root.Close()
+	if int64(len(data)) > maxEditBytes {
+		return 0, fmt.Errorf("file exceeds %d bytes; use fs_write or split the edit", maxEditBytes)
+	}
 
 	text := string(data)
 	count := strings.Count(text, old)
@@ -225,15 +355,25 @@ func (m *Manager) MoveFile(src, dst string) error {
 		return err
 	}
 	if parent := filepath.Dir(dstName); parent != "." {
-		if err := root.MkdirAll(parent, 0o755); err != nil {
+		if err := root.MkdirAll(parent, m.workspaceDirPerm().Perm()); err != nil {
 			return err
 		}
 	}
-	return root.Rename(srcName, dstName)
+	if err := root.Rename(srcName, dstName); err != nil {
+		return err
+	}
+	// Renaming over an existing destination changes the total size.
+	m.invalidateWorkspaceUsage()
+	return nil
 }
 
 // Delete removes a workspace file or directory.
 func (m *Manager) Delete(rel string) error {
+	return m.DeleteContext(context.Background(), rel)
+}
+
+// DeleteContext removes a workspace entry and stops when ctx is canceled.
+func (m *Manager) DeleteContext(ctx context.Context, rel string) error {
 	name, err := normalizeRel(rel)
 	if err != nil {
 		return err
@@ -246,7 +386,52 @@ func (m *Manager) Delete(rel string) error {
 		return err
 	}
 	defer root.Close()
-	return root.RemoveAll(name)
+	if err := removeAllContext(ctx, root, name); err != nil {
+		return err
+	}
+	m.invalidateWorkspaceUsage()
+	return nil
+}
+
+func removeAllContext(ctx context.Context, root *os.Root, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	info, err := root.Lstat(name)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return root.Remove(name)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		d, err := openDirFile(root, name)
+		if err != nil {
+			return err
+		}
+		entries, readErr := d.ReadDir(256)
+		closeErr := d.Close()
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return readErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if len(entries) == 0 {
+			return root.Remove(name)
+		}
+		for _, e := range entries {
+			if err := removeAllContext(ctx, root, filepath.Join(name, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
 }
 
 // Stat returns metadata for a path.

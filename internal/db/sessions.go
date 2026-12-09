@@ -57,3 +57,25 @@ func (s *Store) CleanupExpiredSessions() error {
 	_, err := s.db.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, time.Now().Unix())
 	return err
 }
+
+// ChangePasswordAtomic updates the password, revokes every old session and
+// inserts the replacement session in one transaction.
+func (s *Store) ChangePasswordAtomic(userID int64, passwordHash, tokenHash string, expiresAt int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, passwordHash, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	if _, err := tx.Exec(`INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES(?,?,?,?)`,
+		tokenHash, userID, now, expiresAt); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

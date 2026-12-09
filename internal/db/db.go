@@ -3,6 +3,8 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
+	"os"
 
 	_ "modernc.org/sqlite"
 )
@@ -14,7 +16,13 @@ type Store struct {
 
 // Open opens (and creates if needed) the SQLite database and applies migrations.
 func Open(path string) (*Store, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", path)
+	if path != "" {
+		if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("database path must be a regular file")
+		}
+	}
+	escaped := (&url.URL{Path: path}).EscapedPath()
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", escaped)
 	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -24,10 +32,26 @@ func Open(path string) (*Store, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
+	if path != "" {
+		_ = os.Chmod(path, 0o600)
+	}
 	s := &Store{db: sqlDB}
 	if err := s.migrate(); err != nil {
 		sqlDB.Close()
 		return nil, err
+	}
+	if path != "" {
+		// WAL and SHM files are created by SQLite with the process umask and
+		// can contain session hashes and signing secrets. Refuse symlinks so a
+		// writable data directory cannot redirect the chmod to a host file.
+		for _, p := range []string{path, path + "-wal", path + "-shm"} {
+			if info, err := os.Lstat(p); err == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					return nil, fmt.Errorf("database sidecar must not be a symbolic link: %s", p)
+				}
+				_ = os.Chmod(p, 0o600)
+			}
+		}
 	}
 	return s, nil
 }
@@ -103,6 +127,10 @@ func (s *Store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_keys_user ON mcp_keys(user_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_jobs_status_finished ON jobs(status, finished_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_jobs_sandbox_status ON jobs(sandbox, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at, id)`,
+		`CREATE INDEX IF NOT EXISTS idx_jobs_finished_at ON jobs(finished_at) WHERE status != 'running'`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -116,6 +144,11 @@ func (s *Store) migrate() error {
 		if err := s.ensureColumn("jobs", col.name, col.definition); err != nil {
 			return err
 		}
+	}
+	// This index references a column that older databases only get from the
+	// migration above, so it must run after ensureColumn.
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_jobs_user_created ON jobs(user_id, created_at)`); err != nil {
+		return fmt.Errorf("migrate: %w", err)
 	}
 	return nil
 }

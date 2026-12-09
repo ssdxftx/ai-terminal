@@ -42,7 +42,7 @@ func (m *Manager) RunCode(ctx context.Context, language, code string, timeout ti
 		return nil, err
 	}
 	defer func() { _ = m.removeRuntime(name) }()
-	containerPath := runtimeContainerDir + "/" + name
+	containerPath := m.runtimeExecDir() + "/" + name
 	res, err := m.Exec(ctx, fmt.Sprintf("%s %s", runner, shellQuote(containerPath)), timeout)
 	if err != nil {
 		return nil, err

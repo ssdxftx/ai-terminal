@@ -21,6 +21,8 @@ var (
 )
 
 func (m *Manager) signingSecret() (string, error) {
+	m.secretMu.Lock()
+	defer m.secretMu.Unlock()
 	secret, err := m.store.GetSetting(signingSecretKey, "")
 	if err != nil {
 		return "", err
@@ -28,14 +30,11 @@ func (m *Manager) signingSecret() (string, error) {
 	if secret != "" {
 		return secret, nil
 	}
-	secret, err = auth.RandomID(32)
+	candidate, err := auth.RandomID(32)
 	if err != nil {
 		return "", err
 	}
-	if err := m.store.SetSetting(signingSecretKey, secret); err != nil {
-		return "", err
-	}
-	return secret, nil
+	return m.store.GetOrCreateSetting(signingSecretKey, candidate)
 }
 
 func (m *Manager) sign(action, rel string, exp int64) (string, error) {
@@ -51,7 +50,7 @@ func (m *Manager) sign(action, rel string, exp int64) (string, error) {
 
 // SignTransfer returns an expiry and signature for a path.
 func (m *Manager) SignTransfer(action, rel string, ttl time.Duration) (int64, string, error) {
-	if action != "up" && action != "down" && action != "view" && action != "site" {
+	if action != "up" && action != "down" && action != "view" && action != "site" && action != "archive" {
 		return 0, "", fmt.Errorf("invalid transfer action %q", action)
 	}
 	exp := time.Now().Add(ttl).Unix()
@@ -84,6 +83,11 @@ func (m *Manager) SignSite(rel string, ttl time.Duration) (string, int64, error)
 
 // VerifySite validates a static site token and returns its directory.
 func (m *Manager) VerifySite(token string) (string, int64, error) {
+	if enabled, _, err := m.AccessPolicy(); err != nil {
+		return "", 0, err
+	} else if !enabled {
+		return "", 0, ErrAccessDisabled
+	}
 	b, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
 		return "", 0, ErrSignatureInvalid
@@ -107,6 +111,13 @@ func (m *Manager) VerifySite(token string) (string, int64, error) {
 
 // VerifyTransfer validates a signature produced by SignTransfer.
 func (m *Manager) VerifyTransfer(action, rel string, exp int64, sig string) error {
+	enabled, _, err := m.AccessPolicy()
+	if err != nil {
+		return err
+	}
+	if !enabled {
+		return ErrAccessDisabled
+	}
 	if time.Now().Unix() > exp {
 		return ErrSignatureInvalid
 	}

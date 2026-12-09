@@ -305,7 +305,11 @@ function bindGlobal() {
     try {
       await api("/api/register", {
         method: "POST",
-        body: { username: $("#reg-username").value.trim(), password: $("#reg-password").value },
+        body: {
+          username: $("#reg-username").value.trim(),
+          password: $("#reg-password").value,
+          bootstrap_token: $("#reg-bootstrap") ? $("#reg-bootstrap").value.trim() : "",
+        },
       });
       location.reload();
     } catch (err) {
@@ -417,7 +421,11 @@ async function renderDashboard() {
     <div class="page-head">
       <div>
         <h2>沙箱总览</h2>
-        <p>所有命令与文件操作都发生在隔离容器内，删除容器即可恢复初始状态。</p>
+        <p>${
+      sb.runtime === "local"
+        ? "命令在当前应用容器内以 sandbox 用户运行；重置会清理沙箱进程、任务、会话和运行时状态，不恢复根文件系统。"
+        : "所有命令与文件操作都发生在隔离容器内；重建容器会还原容器内软件，工作区按需清空。"
+    }</p>
       </div>
       <div class="head-actions">${statePill}</div>
     </div>
@@ -431,17 +439,17 @@ async function renderDashboard() {
           <h2 class="hero-title">${
             sb.available ? (running ? "沙箱运行中" : esc(sb.state || "沙箱已停止")) : "Docker 不可用"
           }</h2>
-          <p class="hero-sub">镜像 <code>${esc(sb.image)}</code> · ${sb.network === "none" ? "离线" : "联网"} · 最近使用 ${fmtTime(
+          <p class="hero-sub">运行时 <code>${esc(sb.runtime || "docker")}</code> · 镜像 <code>${esc(sb.image)}</code> · ${sb.network === "none" ? "离线" : "联网"} · 最近使用 ${fmtTime(
     sb.last_used_at
   )}</p>
         </div>
       </div>
       <div class="hero-stats">
         <div class="hero-stat"><span>MCP 密钥</span><strong>${d.key_count}</strong></div>
-        <div class="hero-stat"><span>镜像</span><strong class="${d.image_exists ? "ok-text" : "bad-text"}">${
-    d.image_exists ? "已就绪" : "缺失"
+        <div class="hero-stat"><span>${sb.runtime === "local" ? "运行时" : "镜像"}</span><strong class="${d.image_exists ? "ok-text" : "bad-text"}">${
+    sb.runtime === "local" ? "local" : d.image_exists ? "已就绪" : "缺失"
   }</strong></div>
-        <div class="hero-stat"><span>容器</span><strong class="mono">${esc((sb.container_id || "-").slice(0, 12))}</strong></div>
+        <div class="hero-stat"><span>${sb.runtime === "local" ? "沙箱" : "容器"}</span><strong class="mono">${esc((sb.container_id || "-").slice(0, 12))}</strong></div>
       </div>
     </section>
 
@@ -449,9 +457,9 @@ async function renderDashboard() {
       <div class="card">
         <h3>${icon("box")} 运行信息</h3>
         <div class="kv">
-          <div class="k">镜像</div><div class="v">${esc(sb.image)}</div>
+          <div class="k">${sb.runtime === "local" ? "运行时" : "镜像"}</div><div class="v">${esc(sb.runtime === "local" ? "local" : sb.image)}</div>
           <div class="k">网络</div><div class="v">${esc(sb.network)}</div>
-          <div class="k">容器</div><div class="v">${esc((sb.container_id || "-").slice(0, 16))}</div>
+          <div class="k">${sb.runtime === "local" ? "沙箱" : "容器"}</div><div class="v">${esc((sb.container_id || "-").slice(0, 16))}</div>
           <div class="k">最近使用</div><div class="v">${fmtTime(sb.last_used_at)}</div>
         </div>
         ${sb.docker_error ? `<p style="color:var(--danger);font-size:12px;margin:12px 0 0">${esc(sb.docker_error)}</p>` : ""}
@@ -485,13 +493,17 @@ async function renderDashboard() {
                  <button id="reset-btn" class="btn btn-danger">重置沙箱</button>
                  <button id="refresh-dash" class="btn">刷新</button>
                </div>
-               <div class="row" style="margin-top:12px">
+               ${
+                 sb.runtime === "local"
+                   ? `<p style="color:var(--text-dim);font-size:12px;margin:12px 0 0">local 模式网络固定为 bridge；需要网络隔离时请使用 Docker 运行时。</p>`
+                   : `<div class="row" style="margin-top:12px">
                  <select id="net-select" class="input" style="max-width:140px">
                    <option value="bridge" ${sb.network === "bridge" ? "selected" : ""}>联网 bridge</option>
                    <option value="none" ${sb.network === "none" ? "selected" : ""}>离线 none</option>
                  </select>
                  <button id="net-btn" class="btn btn-sm">切换网络</button>
                </div>`
+               }`
             : `<p style="color:var(--text-dim);font-size:12px;margin:0 0 10px">沙箱为共享实例，仅管理员可重置或切换网络。</p>
                <div class="row"><button id="refresh-dash" class="btn">刷新</button></div>`
         }
@@ -513,7 +525,13 @@ async function renderDashboard() {
     const wipe = $("#wipe-check").checked;
     const ok = await confirmDialog(
       "重置沙箱",
-      wipe ? "将删除容器并清空工作区，确定继续？" : "将删除并重建容器，容器内安装的软件会丢失，工作区保留。确定继续？",
+      sb.runtime === "local"
+        ? wipe
+          ? "将清空工作区并清理沙箱进程、任务、会话和运行时状态，确定继续？"
+          : "将清理沙箱进程、任务、会话和运行时状态，工作区保留。确定继续？"
+        : wipe
+          ? "将删除容器并清空工作区，确定继续？"
+          : "将删除并重建容器，容器内安装的软件会丢失，工作区保留。确定继续？",
       true
     );
     if (!ok) return;
@@ -547,6 +565,7 @@ function truncate(s, n) {
 function jobPill(status) {
   if (status === "running") return '<span class="pill warn"><span class="dot-live"></span>运行中</span>';
   if (status === "killed") return '<span class="pill bad">已终止</span>';
+  if (status === "failed") return '<span class="pill bad">失败</span>';
   return '<span class="pill ok">已完成</span>';
 }
 
@@ -815,13 +834,9 @@ async function renderJobs() {
   $("#content").innerHTML = `
     <div class="page-head">
       <h2>后台任务</h2>
-      <p>由 exec_background 启动的长时间命令，输出保存在工作区 .jobs 目录。</p>
+      <p>由 exec_background 启动的长时间命令，输出保存在私有运行时目录的 jobs 子目录。</p>
     </div>
-    ${
-      state.isAdmin
-        ? '<div class="row end" style="margin-bottom:12px"><button id="jobs-cleanup" class="btn btn-sm">清理 7 天前已完成任务</button></div>'
-        : ""
-    }
+    <div class="row end" style="margin-bottom:12px"><button id="jobs-cleanup" class="btn btn-sm">清理 7 天前已完成任务</button></div>
     <div class="table-wrap">
       <table>
         <thead><tr><th>ID</th><th>命令</th><th>状态</th><th>退出码</th><th>创建时间</th><th></th></tr></thead>
@@ -1012,8 +1027,12 @@ async function renderAudit() {
 }
 
 async function loadAuditPage(reset) {
-  const offset = reset ? 0 : state.auditLogs.length;
-  const d = await api(`/api/audit?limit=100&offset=${offset}`);
+  let url = "/api/audit?limit=100";
+  if (!reset && state.auditLogs.length) {
+    const before = state.auditLogs[state.auditLogs.length - 1].id;
+    url += `&before_id=${encodeURIComponent(before)}`;
+  }
+  const d = await api(url);
   const page = d.logs || [];
   state.auditLogs = reset ? page : state.auditLogs.concat(page);
   drawAudit(page.length);

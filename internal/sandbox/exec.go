@@ -6,12 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/pkg/stdcopy"
 )
+
+const maxExecCommandBytes = 64 << 10
 
 // ExecResult is the outcome of a synchronous command.
 type ExecResult struct {
@@ -27,12 +28,10 @@ type ExecResult struct {
 type limitedBuffer struct {
 	buf       bytes.Buffer
 	max       int
-	total     int
 	truncated bool
 }
 
 func (l *limitedBuffer) Write(p []byte) (int, error) {
-	l.total += len(p)
 	if l.buf.Len() < l.max {
 		remain := l.max - l.buf.Len()
 		if len(p) <= remain {
@@ -54,9 +53,8 @@ func (m *Manager) Exec(ctx context.Context, command string, timeout time.Duratio
 	if strings.TrimSpace(command) == "" {
 		return nil, errors.New("command is empty")
 	}
-	meta, err := m.Ensure(ctx)
-	if err != nil {
-		return nil, err
+	if len(command) > maxExecCommandBytes {
+		return nil, fmt.Errorf("command exceeds %d bytes", maxExecCommandBytes)
 	}
 	if timeout <= 0 {
 		timeout = m.cfg.ExecTimeout
@@ -67,7 +65,15 @@ func (m *Manager) Exec(ctx context.Context, command string, timeout time.Duratio
 		return nil, err
 	}
 	defer release()
-	m.beginActivity()
+	m.lifecycle.RLock()
+	meta, err := m.Ensure(ctx)
+	if err == nil {
+		m.beginActivity()
+	}
+	m.lifecycle.RUnlock()
+	if err != nil {
+		return nil, err
+	}
 	defer m.endActivity()
 	secs := int(timeout.Seconds())
 	if secs < 1 {
@@ -77,6 +83,9 @@ func (m *Manager) Exec(ctx context.Context, command string, timeout time.Duratio
 	start := time.Now()
 	runCtx, cancel := context.WithTimeout(ctx, timeout+10*time.Second)
 	defer cancel()
+	if m.isLocal() {
+		return m.execLocal(ctx, command, timeout, start)
+	}
 
 	execCfg := container.ExecOptions{
 		Cmd:          []string{"timeout", "-s", "KILL", fmt.Sprintf("%ds", secs), "sh", "-lc", command},
@@ -85,11 +94,11 @@ func (m *Manager) Exec(ctx context.Context, command string, timeout time.Duratio
 		WorkingDir:   "/workspace",
 		Env:          []string{"HOME=/root", "TERM=xterm-256color"},
 	}
-	created, err := m.cli.ContainerExecCreate(runCtx, meta.ContainerID, execCfg)
+	created, err := m.docker().ContainerExecCreate(runCtx, meta.ContainerID, execCfg)
 	if err != nil {
 		return nil, fmt.Errorf("exec create: %w", err)
 	}
-	resp, err := m.cli.ContainerExecAttach(runCtx, created.ID, container.ExecAttachOptions{})
+	resp, err := m.docker().ContainerExecAttach(runCtx, created.ID, container.ExecAttachOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("exec attach: %w", err)
 	}
@@ -105,17 +114,33 @@ func (m *Manager) Exec(ctx context.Context, command string, timeout time.Duratio
 		done <- err
 	}()
 
-	var copyErr error
 	select {
-	case copyErr = <-done:
+	case <-done:
 	case <-runCtx.Done():
 		resp.Close()
 		<-done
 	}
 
-	inspect, ierr := m.cli.ContainerExecInspect(context.Background(), created.ID)
-	if ierr != nil && copyErr != nil {
-		return nil, fmt.Errorf("exec inspect: %w", ierr)
+	var inspect container.ExecInspect
+	var ierr error
+	inspectDeadline := time.Now().Add(2 * time.Second)
+	for {
+		inspectCtx, inspectCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		inspect, ierr = m.docker().ContainerExecInspect(inspectCtx, created.ID)
+		inspectCancel()
+		if ierr != nil {
+			return nil, fmt.Errorf("exec inspect: %w", ierr)
+		}
+		if !inspect.Running {
+			break
+		}
+		if time.Now().After(inspectDeadline) {
+			if err := runCtx.Err(); err != nil {
+				return nil, fmt.Errorf("exec canceled but still running: %w", err)
+			}
+			return nil, errors.New("exec attach closed while the command is still running")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	exitCode := inspect.ExitCode
 	elapsed := time.Since(start)
@@ -125,11 +150,11 @@ func (m *Manager) Exec(ctx context.Context, command string, timeout time.Duratio
 	truncated := stdout.truncated || stderr.truncated
 	if m.cfg.OutputLimit > 0 {
 		if len(out) > m.cfg.OutputLimit {
-			out = out[:m.cfg.OutputLimit]
+			out = truncateUTF8(out, m.cfg.OutputLimit)
 			truncated = true
 		}
 		if len(errOut) > m.cfg.OutputLimit {
-			errOut = errOut[:m.cfg.OutputLimit]
+			errOut = truncateUTF8(errOut, m.cfg.OutputLimit)
 			truncated = true
 		}
 	}
@@ -151,28 +176,64 @@ func (m *Manager) Exec(ctx context.Context, command string, timeout time.Duratio
 // execRaw runs argv inside the container and returns combined output. It is used
 // for internal housekeeping commands (never for AI-provided shell strings).
 func (m *Manager) execRaw(ctx context.Context, containerID string, argv []string) (string, int, error) {
-	created, err := m.cli.ContainerExecCreate(ctx, containerID, container.ExecOptions{
+	if m.isLocal() {
+		return m.execRawLocal(ctx, argv)
+	}
+	created, err := m.docker().ContainerExecCreate(ctx, containerID, container.ExecOptions{
 		Cmd: argv, AttachStdout: true, AttachStderr: true, WorkingDir: "/workspace",
 	})
 	if err != nil {
 		return "", -1, err
 	}
-	resp, err := m.cli.ContainerExecAttach(ctx, created.ID, container.ExecAttachOptions{})
+	resp, err := m.docker().ContainerExecAttach(ctx, created.ID, container.ExecAttachOptions{})
 	if err != nil {
 		return "", -1, err
 	}
 	defer resp.Close()
-	var buf bytes.Buffer
-	var wg sync.WaitGroup
-	wg.Add(1)
+	max := int(m.cfg.MaxOutputBytes)
+	if max <= 0 {
+		max = 4 << 20
+	}
+	var buf limitedBuffer
+	buf.max = max
+	done := make(chan error, 1)
 	go func() {
-		defer wg.Done()
-		_, _ = stdcopy.StdCopy(&buf, &buf, resp.Reader)
+		_, err := stdcopy.StdCopy(&buf, &buf, resp.Reader)
+		done <- err
 	}()
-	wg.Wait()
-	inspect, err := m.cli.ContainerExecInspect(ctx, created.ID)
-	if err != nil {
-		return buf.String(), -1, err
+	select {
+	case <-done:
+	case <-ctx.Done():
+		resp.Close()
+		<-done
+		return buf.String(), -1, ctx.Err()
+	}
+	// An attach stream can close before the process exits. Poll the exec state
+	// so a still-running command is never reported as completed with a default
+	// exit code.
+	var inspect container.ExecInspect
+	inspectDeadline := time.Now().Add(2 * time.Second)
+	for {
+		inspectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		inspect, err = m.docker().ContainerExecInspect(inspectCtx, created.ID)
+		cancel()
+		if err != nil {
+			return buf.String(), -1, err
+		}
+		if !inspect.Running {
+			break
+		}
+		if time.Now().After(inspectDeadline) {
+			if err := ctx.Err(); err != nil {
+				return buf.String(), -1, err
+			}
+			return buf.String(), -1, errors.New("exec attach closed while the command is still running")
+		}
+		select {
+		case <-ctx.Done():
+			return buf.String(), -1, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 	return buf.String(), inspect.ExitCode, nil
 }

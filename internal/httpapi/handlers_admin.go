@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/ssdxftx/ai-terminal/internal/auth"
 	"github.com/ssdxftx/ai-terminal/internal/db"
+	"github.com/ssdxftx/ai-terminal/internal/sandbox"
 )
 
 func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
@@ -82,14 +84,16 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Role != nil {
-		_ = s.store.AddAudit(&actor.ID, nil, "user_role", target.Username+"->"+*body.Role, clientIP(r))
+		_ = s.store.AddAudit(&actor.ID, nil, "user_role", target.Username+"->"+*body.Role, s.clientIP(r))
 	}
 	if body.Password != nil {
-		_ = s.store.AddAudit(&actor.ID, nil, "user_password_reset", target.Username, clientIP(r))
+		_ = s.store.AddAudit(&actor.ID, nil, "user_password_reset", target.Username, s.clientIP(r))
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
+
+const maxAuditOffset = 100000
 
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	limit := 100
@@ -104,7 +108,19 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 			offset = n
 		}
 	}
-	logs, err := s.store.ListAudit(limit, offset)
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > maxAuditOffset {
+		offset = maxAuditOffset
+	}
+	var logs []*db.AuditLog
+	var err error
+	if before, perr := strconv.ParseInt(r.URL.Query().Get("before_id"), 10, 64); perr == nil && before > 0 {
+		logs, err = s.store.ListAuditBefore(before, limit)
+	} else {
+		logs, err = s.store.ListAudit(limit, offset)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "database error")
 		return
@@ -155,17 +171,20 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var accessEnabled bool
-	var accessMaxTTL time.Duration
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+
+	oldEnabled, oldMaxTTL, err := s.mgr.AccessPolicy()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "database error")
+		return
+	}
+	accessEnabled := oldEnabled
+	accessMaxTTL := oldMaxTTL
 	updateAccess := body.AccessEnabled != nil || body.AccessMaxTTL != nil
 	if updateAccess {
-		enabled, maxTTL, err := s.mgr.AccessPolicy()
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "database error")
-			return
-		}
 		if body.AccessEnabled != nil {
-			enabled = *body.AccessEnabled
+			accessEnabled = *body.AccessEnabled
 		}
 		if body.AccessMaxTTL != nil {
 			parsed, err := time.ParseDuration(strings.TrimSpace(*body.AccessMaxTTL))
@@ -173,40 +192,62 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusBadRequest, "invalid access_max_ttl")
 				return
 			}
-			maxTTL = parsed
+			accessMaxTTL = parsed
 		}
-		if err := s.mgr.ValidateAccessPolicy(maxTTL); err != nil {
+		if err := s.mgr.ValidateAccessPolicy(accessMaxTTL); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		accessEnabled, accessMaxTTL = enabled, maxTTL
 	}
 
+	oldNetwork := s.mgr.Network()
+	values := make(map[string]string)
 	if updateAccess {
-		if err := s.mgr.SetAccessPolicy(accessEnabled, accessMaxTTL); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
+		for k, v := range sandbox.AccessPolicyValues(accessEnabled, accessMaxTTL) {
+			values[k] = v
 		}
-		_ = s.store.AddAudit(&actor.ID, nil, "settings",
-			"access.enabled="+strconv.FormatBool(accessEnabled)+" access.max_ttl="+accessMaxTTL.String(), clientIP(r))
 	}
 	if body.AllowRegister != nil {
 		v := "false"
 		if *body.AllowRegister {
 			v = "true"
 		}
-		if err := s.store.SetSetting("allow_register", v); err != nil {
+		values["allow_register"] = v
+	}
+	if body.Network != nil {
+		values[sandbox.NetworkSettingKey] = networkMode
+	}
+	// Persist every database-backed setting in one transaction so a partial
+	// failure cannot leave allow_register and the access policy inconsistent.
+	if len(values) > 0 {
+		if err := s.store.SetSettings(values); err != nil {
 			writeErr(w, http.StatusInternalServerError, "database error")
 			return
 		}
-		_ = s.store.AddAudit(&actor.ID, nil, "settings", "allow_register="+v, clientIP(r))
 	}
 	if body.Network != nil {
-		if err := s.mgr.SetNetwork(r.Context(), networkMode); err != nil {
+		opCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 9*time.Minute)
+		defer cancel()
+		if err := s.mgr.ApplyNetwork(opCtx, networkMode); err != nil {
+			// Settings were committed; only the container operation failed.
+			// Revert the network setting and live mode, leaving the rest intact.
+			_ = s.store.SetSetting(sandbox.NetworkSettingKey, oldNetwork)
+			rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			_ = s.mgr.ApplyNetwork(rollbackCtx, oldNetwork)
+			rollbackCancel()
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		_ = s.store.AddAudit(&actor.ID, nil, "settings", "network="+networkMode, clientIP(r))
+	}
+	if updateAccess {
+		_ = s.store.AddAudit(&actor.ID, nil, "settings",
+			"access.enabled="+strconv.FormatBool(accessEnabled)+" access.max_ttl="+accessMaxTTL.String(), s.clientIP(r))
+	}
+	if body.AllowRegister != nil {
+		_ = s.store.AddAudit(&actor.ID, nil, "settings", "allow_register="+strconv.FormatBool(*body.AllowRegister), s.clientIP(r))
+	}
+	if body.Network != nil {
+		_ = s.store.AddAudit(&actor.ID, nil, "settings", "network="+networkMode, s.clientIP(r))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

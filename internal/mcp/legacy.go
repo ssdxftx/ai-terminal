@@ -12,6 +12,10 @@ import (
 // maxRPCBody mirrors the Streamable HTTP transport's default request bound.
 const maxRPCBody = 4 << 20
 
+// legacyProbeBytes bounds how much of a request is buffered just to decide
+// which transport should handle it. The remainder stays streamed.
+const legacyProbeBytes = 64 << 10
+
 // compatHandler routes legacy clients that skip the session handshake to the
 // stateless JSON-RPC handler and everyone else to the Streamable HTTP
 // transport. This lets one URL serve both current and older clients.
@@ -22,14 +26,21 @@ func (s *Server) compatHandler() http.Handler {
 			s.http.ServeHTTP(w, r)
 			return
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRPCBody))
+		limited := http.MaxBytesReader(w, r.Body, maxRPCBody)
+		probe, err := io.ReadAll(io.LimitReader(limited, legacyProbeBytes))
 		if err != nil {
 			writeRPCStatus(w, http.StatusRequestEntityTooLarge, nil, mcp.INVALID_REQUEST, "request body too large")
 			return
 		}
 		_ = r.Body.Close()
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		if !legacyStatelessRequest(r, body) {
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(probe), limited))
+		legacy := legacyStatelessRequest(r, probe)
+		if !legacy && len(probe) == legacyProbeBytes {
+			// The probe was truncated. Use the method token near the start of
+			// the JSON rather than buffering the entire request.
+			legacy = legacyStatelessPrefix(probe)
+		}
+		if !legacy {
 			s.http.ServeHTTP(w, r)
 			return
 		}
@@ -168,4 +179,49 @@ func writeRPCStatus(w http.ResponseWriter, status int, id any, code int, message
 		"id":      id,
 		"error":   map[string]any{"code": code, "message": message},
 	})
+}
+
+func legacyStatelessPrefix(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] == '[' {
+		return true
+	}
+	idx := bytes.Index(trimmed, []byte(`"method"`))
+	if idx < 0 {
+		return false
+	}
+	rest := trimmed[idx+len(`"method"`):]
+	colon := bytes.IndexByte(rest, ':')
+	if colon < 0 {
+		return false
+	}
+	rest = bytes.TrimSpace(rest[colon+1:])
+	if len(rest) == 0 || rest[0] != '"' {
+		return false
+	}
+	rest = rest[1:]
+	end := bytes.IndexByte(rest, '"')
+	if end < 0 {
+		return false
+	}
+	method := string(rest[:end])
+	if method == "" || method == string(mcp.MethodInitialize) {
+		return false
+	}
+	if idx := bytes.Index(trimmed, []byte(mcp.MetaKeyProtocolVersion)); idx >= 0 {
+		rest := trimmed[idx+len(mcp.MetaKeyProtocolVersion):]
+		if colon := bytes.IndexByte(rest, ':'); colon >= 0 {
+			rest = bytes.TrimSpace(rest[colon+1:])
+			if len(rest) > 0 && rest[0] == '"' {
+				rest = rest[1:]
+				if end := bytes.IndexByte(rest, '"'); end >= 0 && mcp.IsModernProtocol(string(rest[:end])) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }

@@ -69,7 +69,7 @@ func TestCloseSessionKeepsOutsideFiles(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(m.cfg.SandboxWorkspace, ".sessions")); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.CloseSession(context.Background(), "passwd"); err != nil {
+	if err := m.CloseSession(context.Background(), "passwd", SessionAccess{Admin: true}); err != nil {
 		t.Fatalf("close session: %v", err)
 	}
 	if _, err := os.Stat(sentinel); err != nil {
@@ -92,7 +92,7 @@ func TestJobStatusIgnoresSymlinkedLog(t *testing.T) {
 	if err := m.store.CreateJob("abc", "default", "echo hi", 100, db.JobOwner{}); err != nil {
 		t.Fatal(err)
 	}
-	view, err := m.JobStatus(context.Background(), "abc")
+	view, err := m.jobStatus(context.Background(), "abc")
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}

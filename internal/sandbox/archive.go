@@ -11,15 +11,21 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
 const (
-	maxArchiveBytes = 512 << 20
-	maxArchiveFiles = 20000
-	archiveDirName  = ".transfers"
-	transferPrefix  = "@transfers/"
+	maxArchiveBytes      = 512 << 20
+	maxArchiveFiles      = 20000
+	maxArchiveCount      = 32
+	maxArchiveTotalBytes = 2 << 30
+	maxArchiveBaseBytes  = 160
+	// ArchivePrefix marks a download URL that resolves to a generated archive
+	// instead of a workspace path.
+	ArchivePrefix = "@archive/"
 )
 
 // PrepareDownload returns a downloadable path. Files are returned unchanged;
@@ -33,7 +39,7 @@ func (m *Manager) PrepareDownload(ctx context.Context, rel string) (string, bool
 	if err != nil {
 		return "", false, err
 	}
-	info, err := root.Stat(name)
+	info, err := root.Lstat(name)
 	root.Close()
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -41,19 +47,25 @@ func (m *Manager) PrepareDownload(ctx context.Context, rel string) (string, bool
 		}
 		return "", false, err
 	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", false, ErrNotRegular
+	}
 	if !info.IsDir() {
+		if !info.Mode().IsRegular() {
+			return "", false, ErrNotRegular
+		}
 		return rel, false, nil
 	}
 	archive, err := m.archiveDir(ctx, name)
 	if err != nil {
 		return "", false, err
 	}
-	return transferPrefix + archive, true, nil
+	return ArchivePrefix + archive, true, nil
 }
 
 // OpenTransfer opens an archive created by PrepareDownload.
 func (m *Manager) OpenTransfer(name string) (*os.File, os.FileInfo, error) {
-	if name == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+	if name == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." || !strings.HasSuffix(name, ".tar.gz") {
 		return nil, nil, ErrNotExist
 	}
 	root, err := m.openRuntimeRoot()
@@ -61,26 +73,11 @@ func (m *Manager) OpenTransfer(name string) (*os.File, os.FileInfo, error) {
 		return nil, nil, err
 	}
 	defer root.Close()
-	info, err := root.Stat(path.Join("transfers", name))
+	f, fi, err := openRegularFile(root, path.Join("transfers", name), os.O_RDONLY)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil, ErrNotExist
 		}
-		return nil, nil, err
-	}
-	if info.IsDir() {
-		return nil, nil, ErrIsDir
-	}
-	f, err := root.Open(path.Join("transfers", name))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil, ErrNotExist
-		}
-		return nil, nil, err
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		f.Close()
 		return nil, nil, err
 	}
 	return f, fi, nil
@@ -101,6 +98,9 @@ func safeBaseName(name string) string {
 	if name == "" || name == "." || name == ".." {
 		return "workspace"
 	}
+	if len(name) > maxArchiveBaseBytes {
+		name = truncateUTF8(name, maxArchiveBaseBytes)
+	}
 	return name
 }
 
@@ -118,13 +118,19 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 		return "", err
 	}
 	defer rtRoot.Close()
-	m.cleanupArchives(rtRoot)
-
 	base := safeBaseName(path.Base(filepath.ToSlash(rel)))
 	name := fmt.Sprintf("%s-%d-%s.tar.gz", base, time.Now().UnixNano(), randomSuffix())
 
+	type archiveEntry struct {
+		path    string
+		name    string
+		isDir   bool
+		size    int64
+		mode    os.FileMode
+		modTime time.Time
+	}
+	entries := make([]archiveEntry, 0, 64)
 	var total int64
-	files := 0
 	err = fs.WalkDir(wsRoot.FS(), rel, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -138,28 +144,61 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 		if d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
-		files++
-		if files > maxArchiveFiles {
+		if !d.IsDir() && !d.Type().IsRegular() {
+			return nil
+		}
+		if len(entries) >= maxArchiveFiles {
 			return errors.New("directory contains too many files")
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		if !info.IsDir() {
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return nil
+		}
+		child, err := filepath.Rel(filepath.FromSlash(rel), filepath.FromSlash(p))
+		if err != nil {
+			return err
+		}
+		archiveName := path.Join(base, filepath.ToSlash(child))
+		if info.IsDir() {
+			archiveName += "/"
+		} else {
 			total += info.Size()
 			if total > maxArchiveBytes {
 				return errors.New("directory exceeds archive size limit")
 			}
 		}
+		entries = append(entries, archiveEntry{
+			path: p, name: archiveName, isDir: info.IsDir(),
+			size: info.Size(), mode: info.Mode().Perm(), modTime: info.ModTime(),
+		})
 		return nil
 	})
 	if err != nil {
 		return "", err
 	}
 
+	// Reserve the uncompressed size against the global archive budget before
+	// writing. cleanupArchives bounds archives already on disk; archiveReserved
+	// accounts for concurrent archives that have not been created yet.
+	m.archiveMu.Lock()
+	disk := m.cleanupArchives(rtRoot)
+	if disk+m.archiveReserved+total > maxArchiveTotalBytes {
+		m.archiveMu.Unlock()
+		return "", errors.New("archive storage limit exceeded")
+	}
+	m.archiveReserved += total
+	m.archiveMu.Unlock()
+	defer func() {
+		m.archiveMu.Lock()
+		m.archiveReserved -= total
+		m.archiveMu.Unlock()
+	}()
+
 	outName := path.Join("transfers", name)
-	out, err := rtRoot.OpenFile(outName, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
+	out, err := rtRoot.OpenFile(outName, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
 	if err != nil {
 		return "", err
 	}
@@ -167,57 +206,57 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 	gz := gzip.NewWriter(out)
 	tw := tar.NewWriter(gz)
 
-	err = fs.WalkDir(wsRoot.FS(), rel, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
+	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
-			return err
+			_ = tw.Close()
+			_ = gz.Close()
+			_ = rtRoot.Remove(outName)
+			return "", err
 		}
-		if p == rel {
-			return nil
+		var f *os.File
+		if !e.isDir {
+			// Open and validate the file before writing its header. If it was
+			// replaced by a FIFO or device after the walk, abort instead of
+			// leaving a header without its data in the tar stream.
+			var openErr error
+			f, _, openErr = openRegularFile(wsRoot, filepath.FromSlash(e.path), os.O_RDONLY)
+			if openErr != nil {
+				err = openErr
+				break
+			}
 		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		child, err := filepath.Rel(filepath.FromSlash(rel), filepath.FromSlash(p))
-		if err != nil {
-			return err
-		}
-		archiveName := path.Join(base, filepath.ToSlash(child))
 		hdr := &tar.Header{
-			Name:    archiveName,
-			Mode:    int64(info.Mode().Perm()),
-			ModTime: info.ModTime(),
+			Name:    e.name,
+			Mode:    int64(e.mode),
+			ModTime: e.modTime,
 		}
-		if info.IsDir() {
+		if e.isDir {
 			hdr.Typeflag = tar.TypeDir
-			hdr.Name += "/"
 		} else {
 			hdr.Typeflag = tar.TypeReg
-			hdr.Size = info.Size()
+			hdr.Size = e.size
 		}
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
+		if werr := tw.WriteHeader(hdr); werr != nil {
+			if f != nil {
+				_ = f.Close()
+			}
+			err = werr
+			break
 		}
-		if info.IsDir() {
-			return nil
+		if e.isDir {
+			continue
 		}
-		f, err := wsRoot.Open(filepath.FromSlash(p))
-		if err != nil {
-			return err
-		}
-		_, copyErr := io.Copy(tw, f)
+		_, copyErr := io.CopyN(tw, ctxReader{ctx: ctx, r: f}, hdr.Size)
 		closeErr := f.Close()
 		if copyErr != nil {
-			return copyErr
+			err = copyErr
+			break
 		}
-		return closeErr
-	})
+		if closeErr != nil {
+			err = closeErr
+			break
+		}
+	}
 	if err != nil {
 		_ = tw.Close()
 		_ = gz.Close()
@@ -225,12 +264,33 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 		return "", err
 	}
 	if err := tw.Close(); err != nil {
+		_ = gz.Close()
+		_ = out.Close()
+		_ = rtRoot.Remove(outName)
 		return "", err
 	}
 	if err := gz.Close(); err != nil {
+		_ = out.Close()
+		_ = rtRoot.Remove(outName)
+		return "", err
+	}
+	if err := out.Close(); err != nil {
+		_ = rtRoot.Remove(outName)
 		return "", err
 	}
 	return name, nil
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 func randomSuffix() string {
@@ -241,25 +301,60 @@ func randomSuffix() string {
 	return token
 }
 
-func (m *Manager) cleanupArchives(root *os.Root) {
+func (m *Manager) cleanupArchives(root *os.Root) int64 {
 	dir, err := root.Open("transfers")
 	if err != nil {
-		return
+		return 0
 	}
-	entries, err := dir.ReadDir(-1)
+	type archiveEntry struct {
+		name    string
+		modTime time.Time
+		size    int64
+	}
+	var entries []archiveEntry
+	for {
+		batch, readErr := dir.ReadDir(256)
+		for _, e := range batch {
+			if !strings.HasSuffix(e.Name(), ".tar.gz") {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			entries = append(entries, archiveEntry{name: e.Name(), modTime: info.ModTime(), size: info.Size()})
+		}
+		if readErr != nil {
+			break
+		}
+		if len(batch) == 0 {
+			break
+		}
+	}
 	_ = dir.Close()
-	if err != nil {
-		return
-	}
+
 	cutoff := time.Now().Add(-24 * time.Hour)
+	keep := entries[:0]
 	for _, e := range entries {
-		if !strings.HasSuffix(e.Name(), ".tar.gz") {
+		if e.modTime.Before(cutoff) {
+			_ = root.Remove(path.Join("transfers", e.name))
 			continue
 		}
-		info, err := e.Info()
-		if err != nil || info.ModTime().After(cutoff) {
-			continue
-		}
-		_ = root.Remove(path.Join("transfers", e.Name()))
+		keep = append(keep, e)
 	}
+	sort.Slice(keep, func(i, j int) bool { return keep[i].modTime.Before(keep[j].modTime) })
+	for len(keep) > maxArchiveCount {
+		_ = root.Remove(path.Join("transfers", keep[0].name))
+		keep = keep[1:]
+	}
+	total := int64(0)
+	for _, a := range keep {
+		total += a.size
+	}
+	for total > maxArchiveTotalBytes && len(keep) > 0 {
+		total -= keep[0].size
+		_ = root.Remove(path.Join("transfers", keep[0].name))
+		keep = keep[1:]
+	}
+	return total
 }

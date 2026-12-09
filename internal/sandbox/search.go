@@ -15,8 +15,12 @@ import (
 )
 
 const (
-	maxSearchFileBytes = 2 << 20
-	maxSearchLineBytes = 1 << 20
+	maxSearchFileBytes   = 2 << 20
+	maxSearchLineBytes   = 1 << 20
+	maxSearchTextBytes   = 512
+	maxSearchResultBytes = 2 << 20
+	maxSearchFiles       = 20000
+	maxSearchTotalBytes  = 256 << 20
 )
 
 // SearchHit is one matching line from a workspace search.
@@ -48,49 +52,106 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 		return nil, false, err
 	}
 	defer root.Close()
-	info, err := root.Stat(name)
+	info, err := root.Lstat(name)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, ErrNotExist
 		}
 		return nil, false, err
 	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, false, ErrNotRegular
+	}
 	if max <= 0 || max > 500 {
 		max = 100
 	}
 	var hits []SearchHit
 	truncated := false
+	resultBytes := 0
+	scannedFiles := 0
+	scannedBytes := int64(0)
+	// Reuse the scanner's initial buffer across files. Allocating a fresh
+	// 64 KiB buffer for every one of up to 20,000 files dominates search
+	// allocations on small-file trees.
+	scanBuf := make([]byte, 64*1024)
 	searchFile := func(p string) (bool, error) {
-		st, err := root.Stat(filepath.FromSlash(p))
-		if err != nil || st.Size() > maxSearchFileBytes {
-			return true, nil
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
-		f, err := root.Open(filepath.FromSlash(p))
+		if scannedFiles >= maxSearchFiles || scannedBytes >= maxSearchTotalBytes {
+			truncated = true
+			return false, nil
+		}
+		f, fi, err := openRegularFile(root, filepath.FromSlash(p), os.O_RDONLY)
 		if err != nil {
 			return true, nil
 		}
 		defer f.Close()
-		head := make([]byte, 8192)
-		n, _ := f.Read(head)
+		if !fi.Mode().IsRegular() || fi.Size() > maxSearchFileBytes {
+			return true, nil
+		}
+		scannedFiles++
+		var head [8192]byte
+		n, _ := f.Read(head[:])
 		if bytes.Contains(head[:n], []byte{0}) {
+			scannedBytes += int64(n)
+			if scannedBytes >= maxSearchTotalBytes {
+				truncated = true
+				return false, nil
+			}
 			return true, nil
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return true, nil
 		}
-		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 64*1024), maxSearchLineBytes)
+		remaining := int64(maxSearchFileBytes)
+		if left := maxSearchTotalBytes - scannedBytes; left < remaining {
+			remaining = left
+		}
+		if remaining <= 0 {
+			truncated = true
+			return false, nil
+		}
+		cr := &countingReader{r: io.LimitReader(f, remaining+1)}
+		scanner := bufio.NewScanner(cr)
+		scanner.Buffer(scanBuf[:0], maxSearchLineBytes)
 		lineNo := 0
 		for scanner.Scan() {
 			lineNo++
+			if lineNo%256 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
 			line := scanner.Text()
 			if re.MatchString(line) {
+				if len(line) > maxSearchTextBytes {
+					line = truncateUTF8(line, maxSearchTextBytes) + "..."
+					truncated = true
+				}
+				resultBytes += len(line) + len(p) + 24
+				if resultBytes > maxSearchResultBytes {
+					truncated = true
+					return false, nil
+				}
 				hits = append(hits, SearchHit{Path: displayPath(p), Line: lineNo, Text: line})
 				if len(hits) >= max {
 					truncated = true
 					return false, nil
 				}
 			}
+		}
+		scannedBytes += cr.n
+		if cr.n > remaining {
+			truncated = true
+			return false, nil
+		}
+		if err := scanner.Err(); err != nil {
+			if errors.Is(err, bufio.ErrTooLong) {
+				truncated = true
+				return false, nil
+			}
+			return false, err
 		}
 		return true, nil
 	}
@@ -109,7 +170,7 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 		}
 		if d.IsDir() {
 			switch d.Name() {
-			case ".git", "node_modules", ".sessions", ".transfers":
+			case ".git", "node_modules":
 				return fs.SkipDir
 			}
 			return nil
@@ -122,7 +183,10 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 				return nil
 			}
 		}
-		cont, _ := searchFile(p)
+		cont, err := searchFile(p)
+		if err != nil {
+			return err
+		}
 		if !cont {
 			return io.EOF
 		}
@@ -132,6 +196,17 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 		return nil, false, err
 	}
 	return hits, truncated, nil
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 func displayPath(p string) string {

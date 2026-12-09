@@ -40,7 +40,7 @@
 | 编号 | 决策 | 结论 | 状态 |
 | --- | --- | --- | --- |
 | D1 | 沙箱基础镜像 | 默认提供 Alpine 轻量镜像，另提供 Debian slim 兼容镜像；AI 的下载/安装/执行全部在容器内完成 | [已完成] |
-| D2 | 沙箱网络 | 默认联网；面板可全局关闭网络（容器以 `--network none` 重建） | [已完成] |
+| D2 | 沙箱网络 | 默认断网；面板可切换为 `bridge` 联网（容器以对应网络模式重建） | [已完成] |
 | D3 | MCP 传输 | 以 Streamable HTTP（`/mcp`）为主，同时兼容旧版 HTTP+SSE（`/sse` + `/message`）与无会话 JSON-RPC（`/mcp/rpc`） | [已完成] |
 | D4 | 语言与形态 | Go 单体二进制，内嵌 Web 面板静态资源 | [已完成] |
 | D5 | 数据库 | SQLite（纯 Go 驱动 `modernc.org/sqlite`，免 CGO） | [已完成] |
@@ -241,8 +241,8 @@ CREATE TABLE audit_logs (
 | `exec` | 1<<0 | `exec` |
 | `exec_background` | 1<<1 | `exec_background`、`job_status`、`job_kill` |
 | `fs_read` | 1<<2 | `fs_list`、`fs_read` |
-| `fs_write` | 1<<3 | `fs_write`、`fs_edit`、`fs_move` |
-| `fs_delete` | 1<<4 | `fs_delete` |
+| `fs_write` | 1<<3 | `fs_write`、`fs_edit` |
+| `fs_delete` | 1<<4 | `fs_delete`、`fs_move` |
 | `upload` | 1<<5 | `upload_url` |
 | `download` | 1<<6 | `download_url` |
 | `container_status` | 1<<7 | `container_status` |
@@ -281,7 +281,7 @@ CREATE TABLE audit_logs (
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `network_mode` | `bridge` | 面板可切换为 `none` |
+| `network_mode` | `none` | 面板可切换为 `bridge` |
 | `memory` | `512m` | 内存上限 |
 | `nano_cpus` | `1.0` CPU | CPU 上限 |
 | `pids_limit` | `256` | 进程数上限 |
@@ -305,7 +305,7 @@ CREATE TABLE audit_logs (
 
 - 同步 `exec`：`ContainerExecCreate` + `ContainerExecAttach` + `stdcopy` 分离 stdout/stderr，读取退出码，外层用 `timeout` 限制时长。
 - 输出超过阈值截断并附提示，避免撑爆上下文。
-- 后台任务：容器内 `setsid` 启动，stdout/stderr 写入 `/workspace/.jobs/<id>.log`，退出码写入 `<id>.exit`，任务元数据写入 SQLite；宿主读取日志实现 `job_status`，`job_kill` 终止进程组。
+- 后台任务：容器内 `setsid` 启动，stdout/stderr 写入 `/run/ai-terminal/jobs/<id>.log`，退出码写入 `<id>.exit`，任务元数据写入 SQLite；宿主读取日志实现 `job_status`，`job_kill` 终止进程组。后台 reconciler 会定期把已结束但无人轮询的任务更新为终态。
 
 ### 9.4 文件与传输
 
@@ -332,8 +332,8 @@ CREATE TABLE audit_logs (
 
 ### 10.1 持久会话与静态预览
 
-- 持久会话：`exec` 传 `session_id` 时，在 `/workspace/.sessions/<id>` 下创建 FIFO 与常驻 shell，命令通过 FIFO 写入，输出写入 `out` 文件并用随机标记分隔；`cd`、`export` 与变量跨调用保留。超时会终止该会话 shell，`session_close` 主动释放。
-- 目录下载：`download_url` 检测到目录时，在 `/workspace/.transfers` 生成 tar.gz（512 MiB / 20000 文件上限），返回签名下载 URL；超过 24 小时的归档在下次生成时清理。
+- 持久会话：`exec` 传 `session_id` 时，在 `/run/ai-terminal/sessions/<id>` 下创建 FIFO 与常驻 shell，命令通过 FIFO 写入，输出写入 `out` 文件并用随机标记分隔；`cd`、`export` 与变量跨调用保留。会话按用户校验所有权，超时会终止该会话 shell，`session_close` 主动释放。
+- 目录下载：`download_url` 检测到目录时，在宿主运行时目录 `transfers/` 生成 tar.gz（512 MiB / 20000 文件上限），通过独立的 `/transfer/archive` 端点返回签名下载 URL；归档限制保留数量和总量，超过 24 小时的归档在下次生成时清理。
 - 静态预览：`preview_url` 生成签名 inline URL，按扩展名设置 Content-Type；HTML 响应带 `Content-Security-Policy: sandbox ...`，运行在不透明源，避免接触面板会话。
 - 静态站点：`preview_site` 对目录签名并返回 `/preview-site/<token>/`，按相对路径提供 HTML/CSS/JS/图片，自动补 `index.html`；这是静态文件服务，不做端口反向代理。
 - 临时访问策略：管理员在设置页控制 `access.enabled` 与 `access.max_ttl`（1 分钟到 24 小时）。`upload_url`、`download_url`、`preview_url`、`preview_site` 统一走 `ClampAccessTTL`，关闭时拒绝生成，超过上限时自动收敛。
@@ -352,7 +352,7 @@ CREATE TABLE audit_logs (
 | `fs_search` | `fs_read` | 正则搜索工作区，支持 glob 与大小写开关 |
 | `fs_write` | `fs_write` | 写入或覆盖文本文件 |
 | `fs_edit` | `fs_write` | 精确文本替换 |
-| `fs_move` | `fs_write` | 移动或重命名 |
+| `fs_move` | `fs_delete` | 移动或重命名 |
 | `fs_delete` | `fs_delete` | 删除文件或目录 |
 | `upload_url` | `upload` | 生成上传签名 URL |
 | `download_url` | `download` | 生成下载签名 URL |

@@ -29,6 +29,28 @@ func (s *Store) DeleteAuditBefore(cutoff int64) (int64, error) {
 	return res.RowsAffected()
 }
 
+// ListAuditBefore returns events older than beforeID using keyset pagination.
+func (s *Store) ListAuditBefore(beforeID int64, limit int) ([]*AuditLog, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.db.Query(`SELECT id, user_id, key_id, action, detail, ip, created_at
+		FROM audit_logs WHERE id < ? ORDER BY id DESC LIMIT ?`, beforeID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*AuditLog
+	for rows.Next() {
+		var a AuditLog
+		if err := rows.Scan(&a.ID, &a.UserID, &a.KeyID, &a.Action, &a.Detail, &a.IP, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &a)
+	}
+	return out, rows.Err()
+}
+
 // ListAudit returns the most recent events.
 func (s *Store) ListAudit(limit, offset int) ([]*AuditLog, error) {
 	if limit <= 0 || limit > 500 {
@@ -36,6 +58,9 @@ func (s *Store) ListAudit(limit, offset int) ([]*AuditLog, error) {
 	}
 	if offset < 0 {
 		offset = 0
+	}
+	if offset > 100000 {
+		offset = 100000
 	}
 	rows, err := s.db.Query(`SELECT id, user_id, key_id, action, detail, ip, created_at
 		FROM audit_logs ORDER BY id DESC LIMIT ? OFFSET ?`, limit, offset)

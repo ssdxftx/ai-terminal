@@ -3,22 +3,21 @@ package mcp
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
-	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	mcpgo "github.com/mark3labs/mcp-go/server"
 
 	"github.com/ssdxftx/ai-terminal/internal/db"
+	"github.com/ssdxftx/ai-terminal/internal/iputil"
 	"github.com/ssdxftx/ai-terminal/internal/perm"
 	"github.com/ssdxftx/ai-terminal/internal/sandbox"
 )
 
 type keyCtxKey struct{}
-type hostCtxKey struct{}
-type schemeCtxKey struct{}
 type ipCtxKey struct{}
 
 // WithKey stores the authenticated MCP key in a context.
@@ -34,23 +33,48 @@ func KeyFromContext(ctx context.Context) *db.MCPKey {
 
 // Server bundles the MCP server and its HTTP transports.
 type Server struct {
-	core          *mcpgo.MCPServer
-	http          *mcpgo.StreamableHTTPServer
-	sse           *mcpgo.SSEServer
-	mgr           *sandbox.Manager
-	store         *db.Store
-	publicBaseURL string
+	core           *mcpgo.MCPServer
+	http           *mcpgo.StreamableHTTPServer
+	sse            *mcpgo.SSEServer
+	mgr            *sandbox.Manager
+	store          *db.Store
+	publicBaseURL  string
+	trustedProxies *iputil.TrustedProxies
+
+	adminMu    sync.Mutex
+	adminCache map[int64]adminCacheEntry
+	touchMu    sync.Mutex
+	touched    map[int64]time.Time
+
+	toolMu       sync.Mutex
+	fsActive     int
+	fsUserActive map[int64]int
+	execActive   map[int64]int
+}
+
+const (
+	maxConcurrentFSTools     = 8
+	maxConcurrentFSPerUser   = 4
+	maxConcurrentExecPerUser = 4
+)
+
+type adminCacheEntry struct {
+	admin bool
+	at    time.Time
 }
 
 // New builds the MCP server and registers every tool.
-func New(mgr *sandbox.Manager, store *db.Store, publicBaseURL string) *Server {
-	s := &Server{mgr: mgr, store: store, publicBaseURL: publicBaseURL}
+func New(mgr *sandbox.Manager, store *db.Store, publicBaseURL string, trustedProxies *iputil.TrustedProxies) *Server {
+	if trustedProxies == nil {
+		trustedProxies = iputil.LoopbackTrustedProxies()
+	}
+	s := &Server{mgr: mgr, store: store, publicBaseURL: publicBaseURL, trustedProxies: trustedProxies}
 	s.core = mcpgo.NewMCPServer(
 		"ai-terminal",
 		"1.0.0",
 		mcpgo.WithToolCapabilities(false),
 		mcpgo.WithRecovery(),
-		mcpgo.WithInstructions("Terminal sandbox for AI. Commands run inside an isolated Docker container; files live under /workspace."),
+		mcpgo.WithInstructions("Terminal sandbox for AI. Commands run in an isolated sandbox; files live under /workspace."),
 		mcpgo.WithToolFilter(s.toolFilter),
 	)
 	s.registerTools()
@@ -82,55 +106,20 @@ func New(mgr *sandbox.Manager, store *db.Store, publicBaseURL string) *Server {
 	return s
 }
 
-// injectRequest copies the authenticated key plus host/scheme information from
-// the HTTP request into the context used by tool handlers.
+// injectRequest copies the authenticated key and client address into the
+// context used by tool handlers.
 func (s *Server) injectRequest(ctx context.Context, r *http.Request) context.Context {
 	ctx = WithKey(ctx, KeyFromContext(r.Context()))
-	host := r.Host
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	if trustedPeer(r.RemoteAddr) {
-		if xf := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xf != "" {
-			host = xf
-		}
-		if xp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xp == "http" || xp == "https" {
-			scheme = xp
-		}
-	}
-	ctx = context.WithValue(ctx, hostCtxKey{}, host)
-	ctx = context.WithValue(ctx, schemeCtxKey{}, scheme)
-	ctx = context.WithValue(ctx, ipCtxKey{}, requestIP(r))
+	ctx = context.WithValue(ctx, ipCtxKey{}, s.clientIP(r))
 	return ctx
 }
 
-func trustedPeer(remote string) bool {
-	host, _, err := net.SplitHostPort(remote)
-	if err != nil {
-		host = remote
+func (s *Server) clientIP(r *http.Request) string {
+	trusted := s.trustedProxies
+	if trusted == nil {
+		trusted = iputil.LoopbackTrustedProxies()
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
-}
-
-func requestIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	if trustedPeer(r.RemoteAddr) {
-		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-			first := strings.TrimSpace(strings.Split(fwd, ",")[0])
-			if net.ParseIP(first) != nil {
-				return first
-			}
-		}
-		if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" && net.ParseIP(real) != nil {
-			return real
-		}
-	}
-	return host
+	return trusted.ClientIP(r)
 }
 
 // Handler returns the compatibility dispatcher for the /mcp endpoint. It
@@ -179,8 +168,45 @@ func (s *Server) keyIsAdmin(key *db.MCPKey) bool {
 	if key == nil {
 		return false
 	}
+	s.adminMu.Lock()
+	if e, ok := s.adminCache[key.UserID]; ok && time.Since(e.at) < 30*time.Second {
+		s.adminMu.Unlock()
+		return e.admin
+	}
+	s.adminMu.Unlock()
+	user, err := s.store.GetUserByID(key.UserID)
+	admin := err == nil && user.Role == "admin"
+	s.adminMu.Lock()
+	if s.adminCache == nil {
+		s.adminCache = make(map[int64]adminCacheEntry)
+	}
+	s.adminCache[key.UserID] = adminCacheEntry{admin: admin, at: time.Now()}
+	s.adminMu.Unlock()
+	return admin
+}
+
+// keyIsAdminNow bypasses the short-lived cache for destructive operations.
+func (s *Server) keyIsAdminNow(key *db.MCPKey) bool {
+	if key == nil {
+		return false
+	}
 	user, err := s.store.GetUserByID(key.UserID)
 	return err == nil && user.Role == "admin"
+}
+
+func (s *Server) touchKey(id int64) {
+	s.touchMu.Lock()
+	if s.touched == nil {
+		s.touched = make(map[int64]time.Time)
+	}
+	now := time.Now()
+	if last, ok := s.touched[id]; ok && now.Sub(last) < time.Minute {
+		s.touchMu.Unlock()
+		return
+	}
+	s.touched[id] = now
+	s.touchMu.Unlock()
+	_ = s.store.TouchKeyUsed(id)
 }
 
 func (s *Server) jobAccess(ctx context.Context) sandbox.JobAccess {
@@ -192,17 +218,98 @@ func (s *Server) jobAccess(ctx context.Context) sandbox.JobAccess {
 	return sandbox.JobAccess{UserID: key.UserID, KeyID: &keyID, Admin: s.keyIsAdmin(key)}
 }
 
+func (s *Server) sessionAccess(ctx context.Context) sandbox.SessionAccess {
+	key := KeyFromContext(ctx)
+	if key == nil {
+		return sandbox.SessionAccess{}
+	}
+	keyID := key.ID
+	return sandbox.SessionAccess{UserID: key.UserID, KeyID: &keyID, Admin: s.keyIsAdmin(key)}
+}
+
 func (s *Server) wrap(name string, fn mcpgo.ToolHandlerFunc) mcpgo.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		key := KeyFromContext(ctx)
 		if key == nil {
 			return mcp.NewToolResultError("missing or invalid API key"), nil
 		}
-		_ = s.store.TouchKeyUsed(key.ID)
+		if isFSBoundTool(name) {
+			if !s.acquireFSTool(key.UserID) {
+				return mcp.NewToolResultError("server is busy with file operations; retry shortly"), nil
+			}
+			defer s.releaseFSTool(key.UserID)
+		}
+		if name == "exec" || name == "run_code" {
+			if !s.acquireUserExec(key.UserID) {
+				return mcp.NewToolResultError("too many concurrent commands for this user"), nil
+			}
+			defer s.releaseUserExec(key.UserID)
+		}
+		s.touchKey(key.ID)
 		ip, _ := ctx.Value(ipCtxKey{}).(string)
 		_ = s.store.AddAudit(nil, &key.ID, "mcp."+name, auditSummary(req), ip)
 		return fn(ctx, req)
 	}
+}
+
+func isFSBoundTool(name string) bool {
+	switch name {
+	case "fs_list", "fs_read", "fs_search", "fs_write", "fs_edit", "fs_move", "fs_delete":
+		return true
+	}
+	return false
+}
+
+func (s *Server) acquireFSTool(userID int64) bool {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+	if s.fsUserActive == nil {
+		s.fsUserActive = make(map[int64]int)
+	}
+	if s.fsActive >= maxConcurrentFSTools || s.fsUserActive[userID] >= maxConcurrentFSPerUser {
+		return false
+	}
+	s.fsActive++
+	s.fsUserActive[userID]++
+	return true
+}
+
+func (s *Server) releaseFSTool(userID int64) {
+	s.toolMu.Lock()
+	if s.fsActive > 0 {
+		s.fsActive--
+	}
+	if s.fsUserActive[userID] > 0 {
+		s.fsUserActive[userID]--
+		if s.fsUserActive[userID] == 0 {
+			delete(s.fsUserActive, userID)
+		}
+	}
+	s.toolMu.Unlock()
+}
+
+func (s *Server) acquireUserExec(userID int64) bool {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+	if s.execActive == nil {
+		s.execActive = make(map[int64]int)
+	}
+	if s.execActive[userID] >= maxConcurrentExecPerUser {
+		return false
+	}
+	s.execActive[userID]++
+	return true
+}
+
+func (s *Server) releaseUserExec(userID int64) {
+	s.toolMu.Lock()
+	if s.execActive[userID] > 0 {
+		s.execActive[userID]--
+		if s.execActive[userID] == 0 {
+			delete(s.execActive, userID)
+		}
+	}
+	s.toolMu.Unlock()
 }
 
 func auditSummary(req mcp.CallToolRequest) string {
@@ -217,7 +324,7 @@ func auditSummary(req mcp.CallToolRequest) string {
 		if s, ok := v.(string); ok && len(s) > 120 {
 			switch k {
 			case "content", "old_string", "new_string":
-				safe[k] = s[:120] + "...(truncated)"
+				safe[k] = truncateUTF8(s, 120) + "...(truncated)"
 				continue
 			}
 		}
@@ -228,7 +335,19 @@ func auditSummary(req mcp.CallToolRequest) string {
 		return ""
 	}
 	if len(b) > 500 {
-		return string(b[:500]) + "..."
+		return truncateUTF8(string(b), 500) + "..."
 	}
 	return string(b)
+}
+
+// truncateUTF8 cuts s to at most n bytes without splitting a rune.
+func truncateUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
