@@ -16,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/ssdxftx/ai-terminal/internal/db"
 )
 
 const (
@@ -49,6 +51,7 @@ type shellSession struct {
 
 	stateMu    sync.Mutex
 	closed     bool
+	lastUsed   time.Time
 	cancels    map[uint64]context.CancelFunc
 	nextCancel uint64
 
@@ -62,6 +65,7 @@ func newShellSession(id string, userID int64, keyID *int64) *shellSession {
 		generation: newSessionGeneration(),
 		userID:     userID,
 		keyID:      keyID,
+		lastUsed:   time.Now(),
 		cancels:    make(map[uint64]context.CancelFunc),
 		execSem:    make(chan struct{}, 1),
 	}
@@ -79,6 +83,21 @@ func (s *shellSession) isClosed() bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return s.closed
+}
+
+func (s *shellSession) touch() {
+	s.stateMu.Lock()
+	s.lastUsed = time.Now()
+	s.stateMu.Unlock()
+}
+
+func (s *shellSession) idleFor(now time.Time) time.Duration {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.lastUsed.IsZero() {
+		return 0
+	}
+	return now.Sub(s.lastUsed)
 }
 
 func (s *shellSession) markClosed() {
@@ -219,23 +238,35 @@ func (m *Manager) sessionState(id string, access SessionAccess) (*shellSession, 
 	// Disk I/O happens outside sessMu so one slow filesystem cannot block all
 	// session lookups.
 	existed := m.sessionRuntimeExists(id)
-	ownerID := access.UserID
-	ownerBytes, ownerErr := m.readRuntimeLimit("sessions/"+id+"/owner", 64)
-	if ownerErr == nil {
-		if parsed, perr := strconv.ParseInt(strings.TrimSpace(string(ownerBytes)), 10, 64); perr == nil && parsed != 0 {
-			if !access.Admin && parsed != access.UserID {
+	ownerID, ownerErr := m.store.GetSessionOwner(id)
+	if ownerErr != nil && !errors.Is(ownerErr, db.ErrNotFound) {
+		return nil, fmt.Errorf("read session owner: %w", ownerErr)
+	}
+	// The database owner is authoritative. If the runtime directory vanished,
+	// keep the binding so another user cannot claim the id after deleting it;
+	// the original owner can still recreate the directory.
+	if errors.Is(ownerErr, db.ErrNotFound) {
+		// Upgrade path for sessions created before owners were stored in the
+		// database. The file is only used once to seed the database; later
+		// changes made inside the sandbox are ignored.
+		if b, err := m.readRuntimeLimit("sessions/"+id+"/owner", 64); err == nil {
+			if parsed, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); perr == nil && parsed > 0 {
+				ownerID = parsed
+			}
+		}
+		if ownerID == 0 {
+			if existed && !access.Admin {
 				return nil, ErrSessionForbidden
 			}
-			ownerID = parsed
+			ownerID = access.UserID
 		}
-	} else if m.sessionRuntimeExists(id) {
-		// Session files exist but the owner metadata is gone. Refuse to let a
-		// non-admin claim them; an administrator may reclaim and close them.
-		if !access.Admin {
-			return nil, ErrSessionForbidden
+		if err := m.store.SetSessionOwner(id, ownerID); err != nil {
+			return nil, fmt.Errorf("persist session owner: %w", err)
 		}
 	}
-
+	if !access.Admin && ownerID != access.UserID {
+		return nil, ErrSessionForbidden
+	}
 	if err := m.writeRuntime("sessions/"+id+"/owner", []byte(strconv.FormatInt(ownerID, 10)), 0o600); err != nil {
 		if !existed {
 			_ = m.removeRuntimeAll("sessions/" + id)
@@ -307,6 +338,7 @@ func (m *Manager) ExecSession(ctx context.Context, command, sessionID string, ti
 	if err != nil {
 		return nil, err
 	}
+	session.touch()
 	// Cancel the wait as well as the running command when the session is
 	// closed. This keeps CloseSession from waiting behind a request that is
 	// still queued for a global execution slot.
@@ -329,12 +361,21 @@ func (m *Manager) ExecSession(ctx context.Context, command, sessionID string, ti
 	}
 	defer release()
 
+	// Keep the lifecycle read lock through session setup and the FIFO write.
+	// Reset takes the write lock before removing session directories; without
+	// this, a reset could delete the files between the owner/script writes and
+	// the shell launch, leaving an orphan shell or a half-created session.
 	m.lifecycle.RLock()
+	lifecycleLocked := true
+	defer func() {
+		if lifecycleLocked {
+			m.lifecycle.RUnlock()
+		}
+	}()
 	meta, err := m.Ensure(cmdCtx)
 	if err == nil {
 		m.beginActivity()
 	}
-	m.lifecycle.RUnlock()
 	if err != nil {
 		return nil, err
 	}
@@ -405,7 +446,18 @@ func (m *Manager) ExecSession(ctx context.Context, command, sessionID string, ti
 	}
 	begin := "__AT_BEGIN_" + token + "__"
 	end := "__AT_END_" + token + "__:"
-	payload := fmt.Sprintf("printf '%s\\n'\n%s\nprintf '%s%%s\\n' \"$?\"\n", begin, command, end)
+	statusName := ".status-" + token
+	statusPath := m.runtimeExecDir() + "/sessions/" + sessionID + "/" + statusName
+	outPath := m.runtimeExecDir() + "/sessions/" + sessionID + "/out"
+	// Redirect the command group's stdin to /dev/null so it cannot consume the
+	// FIFO markers or the next command. head caps output per command, so the
+	// old shell-lifetime dd budget is no longer needed.
+	payload := fmt.Sprintf(
+		"printf '%s\\n'\nrm -f %s\n"+
+			"{ {\n%s\n} 2>&1 </dev/null; printf '%%s' \"$?\" > %s; } | head -c %d >> %s\n"+
+			"printf '%s%%s\\n' \"$(cat %s 2>/dev/null)\"\nrm -f %s\n",
+		begin, shellQuote(statusPath), command, shellQuote(statusPath), maxSessionOutputBytes, shellQuote(outPath),
+		end, shellQuote(statusPath), shellQuote(statusPath))
 	if len(payload) > maxSessionCommandBytes {
 		return nil, fmt.Errorf("wrapped command exceeds %d bytes", maxSessionCommandBytes)
 	}
@@ -416,6 +468,8 @@ func (m *Manager) ExecSession(ctx context.Context, command, sessionID string, ti
 		m.killSession(context.Background(), sessionID, session.generation)
 		return nil, fmt.Errorf("write session: %w", err)
 	}
+	m.lifecycle.RUnlock()
+	lifecycleLocked = false
 	session.setupMu.Unlock()
 	setupLocked = false
 
@@ -493,11 +547,12 @@ func (m *Manager) ExecSession(ctx context.Context, command, sessionID string, ti
 			if done {
 				m.touch()
 				out, limited := m.limitSessionOutput(parser.outputString())
+				truncated := parser.truncated || limited || len(parser.output) >= maxSessionOutputBytes
 				return &ExecResult{
 					ExitCode:   code,
 					Stdout:     out,
 					Stderr:     "",
-					Truncated:  parser.truncated || limited,
+					Truncated:  truncated,
 					DurationMS: time.Since(start).Milliseconds(),
 				}, nil
 			}
@@ -686,17 +741,26 @@ func (m *Manager) ensureSessionShell(ctx context.Context, containerID, id string
 }
 
 func sessionScript(id, generation, runtimeDir string) string {
-	maxOutputBlocks := strconv.Itoa(maxSessionOutputBytes / 4096)
 	return `#!/bin/sh
 dir=` + shellQuote(runtimeDir+"/sessions/"+id) + `
 gen='` + generation + `'
+sid=` + shellQuote(id) + `
 mkdir -p "$dir" || exit 1
 [ -p "$dir/in" ] || mkfifo "$dir/in" || exit 1
 pid_alive() {
   [ -f "$1" ] || return 1
   read p g < "$1" || return 1
   [ "$g" = "$gen" ] || return 1
-  kill -0 "$p" 2>/dev/null
+  kill -0 "$p" 2>/dev/null || return 1
+  cmd=$(tr '\000' ' ' < /proc/"$p"/cmdline 2>/dev/null) || return 1
+  case "$cmd" in
+    *"sessions/$sid "*|*"sessions/$sid") return 0 ;;
+  esac
+  fd0=$(readlink /proc/"$p"/fd/0 2>/dev/null) || return 1
+  case "$fd0" in
+    *"sessions/$sid/in"*) return 0 ;;
+  esac
+  return 1
 }
 kill_stale() {
   [ -f "$1" ] || return 0
@@ -716,7 +780,7 @@ start_shell() {
   if pid_alive "$dir/shell.pid"; then return 0; fi
   kill_stale "$dir/shell.pid"
   : >> "$dir/out"
-  setsid sh -c 'exec sh < "$0/in" 2>&1 | { dd bs=4096 count=` + maxOutputBlocks + ` >> "$0/out" 2>/dev/null; cat >/dev/null; }' "$dir" >/dev/null 2>&1 &
+  setsid sh -c 'exec sh < "$0/in" 2>&1 | cat >> "$0/out"' "$dir" >/dev/null 2>&1 &
   echo $! "$gen" > "$dir/shell.pid"
 }
 start_keep
@@ -836,12 +900,56 @@ func (m *Manager) truncateSessionOutput(id string) {
 	_ = f.Close()
 }
 
+// sessionProcessAlive reports whether a persisted shell pid still belongs to
+// this session and is alive. It prevents orphan cleanup after a restart from
+// deleting a session that is still being used.
+func (m *Manager) sessionProcessAlive(ctx context.Context, sessionID, generation string) bool {
+	if generation == "" {
+		return false
+	}
+	if !m.isLocal() && m.docker() == nil {
+		return false
+	}
+	meta, err := m.store.GetSandbox(DefaultID)
+	if err != nil || meta.ContainerID == "" {
+		return false
+	}
+	script := fmt.Sprintf(`dir=%s
+gen=%s
+self=$$
+for f in "$dir/shell.pid" "$dir/keep.pid"; do
+  [ -f "$f" ] || continue
+  read p g < "$f" || continue
+  [ "$g" = "$gen" ] || continue
+  [ "$p" = "$self" ] && continue
+  kill -0 "$p" 2>/dev/null || continue
+  cmd=$(tr '\000' ' ' < /proc/"$p"/cmdline 2>/dev/null) || continue
+  case "$cmd" in
+    *"sessions/%s "*|*"sessions/%s") exit 0 ;;
+  esac
+  fd0=$(readlink /proc/"$p"/fd/0 2>/dev/null) || continue
+  case "$fd0" in
+    *"sessions/%s/in"*) exit 0 ;;
+  esac
+done
+exit 1`, shellQuote(m.runtimeExecDir()+"/sessions/"+sessionID), shellQuote(generation), sessionID, sessionID, sessionID)
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, code, err := m.execRaw(checkCtx, meta.ContainerID, []string{"sh", "-c", script})
+	return err == nil && code == 0
+}
+
 // CleanupOrphanSessions removes session directories that are no longer
 // registered in memory and have not changed for olderThan. The init lock
 // prevents a concurrent sessionState from recreating a directory while it is
 // being removed.
 func (m *Manager) CleanupOrphanSessions(ctx context.Context, olderThan time.Duration) error {
 	if olderThan <= 0 {
+		return nil
+	}
+	if m.runtimeMode == "docker" && m.docker() == nil {
+		// Without Docker we cannot verify whether a persisted shell is still
+		// alive, so do not risk deleting an active session.
 		return nil
 	}
 	m.sessInitMu.Lock()
@@ -860,13 +968,24 @@ func (m *Manager) CleanupOrphanSessions(ctx context.Context, olderThan time.Dura
 	}
 	defer dir.Close()
 	cutoff := time.Now().Add(-olderThan)
+	scanned := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		entries, readErr := dir.ReadDir(256)
 		for _, e := range entries {
-			if !e.IsDir() || !sessionIDPattern.MatchString(e.Name()) {
+			scanned++
+			if scanned > maxRuntimeScanEntries {
+				return errors.New("session runtime contains too many entries")
+			}
+			if !sessionIDPattern.MatchString(e.Name()) {
+				if info, ierr := e.Info(); ierr == nil && info.ModTime().Before(cutoff) {
+					_ = removeAllContext(ctx, root, filepath.Join("sessions", e.Name()))
+				}
+				continue
+			}
+			if !e.IsDir() {
 				continue
 			}
 			m.sessMu.Lock()
@@ -885,10 +1004,14 @@ func (m *Manager) CleanupOrphanSessions(ctx context.Context, olderThan time.Dura
 					generation = gen
 				}
 			}
+			if m.sessionProcessAlive(ctx, e.Name(), generation) {
+				continue
+			}
 			m.killSession(ctx, e.Name(), generation)
 			if err := removeAllContext(ctx, root, filepath.Join("sessions", e.Name())); err != nil {
 				return err
 			}
+			_ = m.store.DeleteSessionOwner(e.Name())
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
@@ -930,6 +1053,7 @@ func (m *Manager) CloseSession(ctx context.Context, sessionID string, access Ses
 	if err := m.removeRuntimeAll("sessions/" + sessionID); err != nil {
 		return err
 	}
+	_ = m.store.DeleteSessionOwner(sessionID)
 	m.sessMu.Lock()
 	if m.sessions[sessionID] == session {
 		delete(m.sessions, sessionID)
@@ -960,16 +1084,21 @@ func (m *Manager) closeOrphanSession(ctx context.Context, sessionID string, acce
 	}
 	m.sessMu.Unlock()
 
-	owner := int64(0)
-	ownerKnown := false
-	if b, err := m.readRuntimeLimit("sessions/"+sessionID+"/owner", 64); err == nil {
-		if parsed, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); perr == nil && parsed != 0 {
-			owner = parsed
-			ownerKnown = true
-			if !access.Admin && owner != access.UserID {
-				return ErrSessionForbidden
+	owner, ownerErr := m.store.GetSessionOwner(sessionID)
+	ownerKnown := ownerErr == nil
+	if ownerErr != nil && !errors.Is(ownerErr, db.ErrNotFound) {
+		return fmt.Errorf("read session owner: %w", ownerErr)
+	}
+	if !ownerKnown {
+		if b, err := m.readRuntimeLimit("sessions/"+sessionID+"/owner", 64); err == nil {
+			if parsed, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); perr == nil && parsed != 0 {
+				owner = parsed
+				ownerKnown = true
 			}
 		}
+	}
+	if ownerKnown && !access.Admin && owner != access.UserID {
+		return ErrSessionForbidden
 	}
 	if !ownerKnown && m.sessionRuntimeExists(sessionID) && !access.Admin {
 		return ErrSessionForbidden
@@ -984,8 +1113,17 @@ func (m *Manager) closeOrphanSession(ctx context.Context, sessionID string, acce
 
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	m.killSession(cleanupCtx, sessionID, "")
+	generation := ""
+	if b, err := m.readRuntimeLimit("sessions/"+sessionID+"/shell.pid", 64); err == nil {
+		if _, gen, err := parsePIDGeneration(string(b)); err == nil {
+			generation = gen
+		}
+	}
+	m.killSession(cleanupCtx, sessionID, generation)
 	err := m.removeRuntimeAll("sessions/" + sessionID)
+	if err == nil {
+		_ = m.store.DeleteSessionOwner(sessionID)
+	}
 	m.sessMu.Lock()
 	if m.sessions[sessionID] == tomb {
 		delete(m.sessions, sessionID)
@@ -1008,14 +1146,29 @@ func (m *Manager) killSession(ctx context.Context, sessionID, generation string)
 		if err != nil {
 			continue
 		}
-		// A stale command from an old session must never terminate the shell
-		// of a newer session that reuses the same id.
-		if generation != "" && gen != generation {
+		// Require the generation written by this session. A missing or empty
+		// generation means the pid cannot be attributed safely, so leave the
+		// pid file alone instead of risking a kill of an unrelated process.
+		if generation == "" || gen != generation {
 			continue
 		}
 		killCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_, _, _ = m.execRaw(killCtx, meta.ContainerID, []string{"sh", "-c",
-			fmt.Sprintf("kill -KILL -%d 2>/dev/null || kill -KILL %d 2>/dev/null || true", pid, pid)})
+		script := fmt.Sprintf(`p=%d
+id=%s
+kill -0 "$p" 2>/dev/null || exit 1
+cmd=$(tr '\000' ' ' < /proc/"$p"/cmdline 2>/dev/null) || exit 1
+case "$cmd" in
+  *"sessions/$id "*|*"sessions/$id") ;;
+  *)
+    fd0=$(readlink /proc/"$p"/fd/0 2>/dev/null) || exit 1
+    case "$fd0" in
+      *"sessions/$id/in"*) ;;
+      *) exit 1 ;;
+    esac
+    ;;
+esac
+kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true`, pid, shellQuote(sessionID))
+		_, _, _ = m.execRaw(killCtx, meta.ContainerID, []string{"sh", "-c", script})
 		cancel()
 		_ = m.removeRuntime("sessions/" + sessionID + "/" + name)
 	}

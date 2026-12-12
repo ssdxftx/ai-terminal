@@ -16,6 +16,7 @@ import (
 	"github.com/ssdxftx/ai-terminal/internal/auth"
 	"github.com/ssdxftx/ai-terminal/internal/config"
 	"github.com/ssdxftx/ai-terminal/internal/db"
+	"github.com/ssdxftx/ai-terminal/internal/iputil"
 	"github.com/ssdxftx/ai-terminal/internal/mcp"
 	"github.com/ssdxftx/ai-terminal/internal/sandbox"
 )
@@ -33,18 +34,19 @@ func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := &config.Config{
-		DataDir:          dir,
-		DBPath:           filepath.Join(dir, "test.db"),
-		SandboxWorkspace: filepath.Join(dir, "workspace"),
-		SandboxImage:     "test-image",
-		SandboxNetwork:   "bridge",
-		SandboxMemory:    "256m",
-		SandboxCPUs:      1,
-		SandboxPidsLimit: 128,
-		SessionTTL:       time.Hour,
-		AllowRegister:    true,
-		OutputLimit:      100000,
-		MaxOutputBytes:   1 << 20,
+		DataDir:                dir,
+		DBPath:                 filepath.Join(dir, "test.db"),
+		SandboxWorkspace:       filepath.Join(dir, "workspace"),
+		SandboxImage:           "test-image",
+		SandboxNetwork:         "bridge",
+		SandboxMemory:          "256m",
+		SandboxCPUs:            1,
+		SandboxPidsLimit:       128,
+		SessionTTL:             time.Hour,
+		AllowRegister:          true,
+		AllowInsecureBootstrap: true,
+		OutputLimit:            100000,
+		MaxOutputBytes:         1 << 20,
 	}
 	if err := cfg.EnsureDirs(); err != nil {
 		t.Fatalf("dirs: %v", err)
@@ -451,4 +453,36 @@ func TestDashboardHidesHostFieldsFromNonAdmin(t *testing.T) {
 	if _, ok := sandbox["container_id"]; ok {
 		t.Fatal("non-admin dashboard leaked container id")
 	}
+}
+
+func TestRegisterFirstUserRequiresExplicitInsecureBootstrap(t *testing.T) {
+	env := newTestEnv(t)
+	env.cfg.AllowInsecureBootstrap = false
+	resp := env.do(t, "POST", "/api/register", map[string]string{"username": "admin", "password": "password123"}, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", resp.StatusCode)
+	}
+}
+
+func TestOriginAllowedAcceptsConfiguredPublicHost(t *testing.T) {
+	s := &Server{cfg: &config.Config{PublicBaseURL: "https://panel.example.com", TrustedProxies: iputil.LoopbackTrustedProxies()}}
+	r := httptest.NewRequest("POST", "http://127.0.0.1:8080/api/settings", nil)
+	r.Host = "127.0.0.1:8080"
+	r.RemoteAddr = "127.0.0.1:1234"
+	u, _ := url.Parse("https://panel.example.com")
+	if !s.originAllowed(r, u) {
+		t.Fatal("configured public origin should be accepted after Host rewrite")
+	}
+	if s.originAllowed(r, mustURL(t, "https://evil.example.com")) {
+		t.Fatal("unrelated origin should be rejected")
+	}
+}
+
+func mustURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
 }

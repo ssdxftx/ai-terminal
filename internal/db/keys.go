@@ -136,8 +136,18 @@ func (s *Store) UpdateKeyName(id int64, name string) error {
 
 // UpdateKeySecret replaces the stored prefix and hash after rotation.
 func (s *Store) UpdateKeySecret(id int64, prefix, hash string) error {
-	_, err := s.db.Exec(`UPDATE mcp_keys SET key_prefix = ?, key_hash = ? WHERE id = ?`, prefix, hash, id)
-	return err
+	res, err := s.db.Exec(`UPDATE mcp_keys SET key_prefix = ?, key_hash = ? WHERE id = ?`, prefix, hash, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // UpdateKeyPermissions replaces the permission bitmask.

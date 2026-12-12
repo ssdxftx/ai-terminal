@@ -33,7 +33,8 @@ services:
       AT_WORKSPACE_QUOTA: "${AT_WORKSPACE_QUOTA:-2147483648}"
       AT_TRUSTED_PROXIES: "${AT_TRUSTED_PROXIES:-127.0.0.0/8,::1/128}"
       AT_SECURE_COOKIES: "${AT_SECURE_COOKIES:-true}"
-      AT_BOOTSTRAP_TOKEN: "${AT_BOOTSTRAP_TOKEN:-}"
+      # Required: set a long random value for the first administrator.
+      AT_BOOTSTRAP_TOKEN: "${AT_BOOTSTRAP_TOKEN:?set AT_BOOTSTRAP_TOKEN to a long random value}"
       # Optional public origin, e.g. https://mcp.example.com. When set, the
       # legacy SSE transport returns an absolute message endpoint.
       AT_PUBLIC_URL: "${AT_PUBLIC_URL:-}"
@@ -41,20 +42,16 @@ services:
       - "${AT_DATA_HOST:-/opt/ai-terminal/data}:${AT_DATA_HOST:-/opt/ai-terminal/data}"
       - /var/run/docker.sock:/var/run/docker.sock
     read_only: true
+    mem_limit: "${AT_CONTROL_MEMORY:-1g}"
+    cpus: "${AT_CONTROL_CPUS:-1.0}"
+    pids_limit: 512
     tmpfs:
       - /tmp:rw,nosuid,size=256m
     cap_drop:
       - ALL
-    # Local mode needs these for the root entrypoint to chown the data volume
-    # and drop commands to the sandbox user. Docker mode does not use them.
-    cap_add:
-      - CHOWN
-      - DAC_OVERRIDE
-      - FOWNER
-      - FSETID
-      - KILL
-      - SETUID
-      - SETGID
+    # This compose file runs the Docker sandbox runtime. The control process
+    # only needs the Docker socket and does not need local-mode chown/setuid
+    # capabilities. Use deploy/install.sh's single-image command for local mode.
     security_opt:
       - no-new-privileges:true
     healthcheck:

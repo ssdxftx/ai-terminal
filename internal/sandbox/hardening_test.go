@@ -169,6 +169,50 @@ func TestSessionOwnership(t *testing.T) {
 	}
 }
 
+func TestSessionOwnerSurvivesMissingRuntimeDir(t *testing.T) {
+	m := newTestManager(t)
+	owner := SessionAccess{UserID: 1}
+	if _, err := m.sessionState("kept", owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(m.runtimeRootDir(), "sessions", "kept")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.sessionState("kept", SessionAccess{UserID: 2}); !errors.Is(err, ErrSessionForbidden) {
+		t.Fatalf("other user err = %v, want ErrSessionForbidden", err)
+	}
+	// The original owner may recreate the directory after the runtime was
+	// cleared by a command or crash.
+	if _, err := m.sessionState("kept", owner); err != nil {
+		t.Fatalf("owner could not recreate session: %v", err)
+	}
+}
+
+func TestUnescapeMountPath(t *testing.T) {
+	got := unescapeMountPath(`/data/with\040space/and\011tab`)
+	if got != "/data/with space/and\ttab" {
+		t.Fatalf("unescape = %q", got)
+	}
+}
+
+func TestSessionOwnerDatabaseOverridesWritableFile(t *testing.T) {
+	m := newTestManager(t)
+	if _, err := m.sessionState("db-owned", SessionAccess{UserID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a sandbox user replacing the owner file after the session has
+	// been established, then a process restart dropping in-memory state.
+	if err := m.writeRuntime("sessions/db-owned/owner", []byte("2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.sessMu.Lock()
+	delete(m.sessions, "db-owned")
+	m.sessMu.Unlock()
+	if _, err := m.sessionState("db-owned", SessionAccess{UserID: 2}); !errors.Is(err, ErrSessionForbidden) {
+		t.Fatalf("err = %v, want ErrSessionForbidden", err)
+	}
+}
+
 func TestResetRuntimeStateFailsRunningJobs(t *testing.T) {
 	m := newTestManager(t)
 	if err := m.store.CreateJob("run1", DefaultID, "sleep 100", time.Now().Unix(), db.JobOwner{}); err != nil {
@@ -253,5 +297,43 @@ func TestStartBackgroundRejectsLargeCommand(t *testing.T) {
 	command := strings.Repeat("x", maxJobCommandBytes+1)
 	if _, err := m.StartBackground(context.Background(), command, JobAccess{UserID: 1}); err == nil {
 		t.Fatal("expected oversized command to be rejected")
+	}
+}
+
+func TestSessionRejectsMalformedOwnerFile(t *testing.T) {
+	m := newTestManager(t)
+	if err := m.writeRuntime("sessions/bad/owner", []byte("0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.sessionState("bad", SessionAccess{UserID: 2}); !errors.Is(err, ErrSessionForbidden) {
+		t.Fatalf("err = %v, want ErrSessionForbidden", err)
+	}
+}
+
+func TestWorkspaceQuotaReservationsAreSerialized(t *testing.T) {
+	m := newTestManager(t)
+	m.cfg.WorkspaceQuota = 100
+	const writers = 10
+	errs := make(chan error, writers)
+	for i := 0; i < writers; i++ {
+		go func(i int) {
+			errs <- m.WriteFile(fmt.Sprintf("f-%d.txt", i), strings.Repeat("x", 20))
+		}(i)
+	}
+	success := 0
+	for i := 0; i < writers; i++ {
+		if err := <-errs; err == nil {
+			success++
+		}
+	}
+	if success > 5 {
+		t.Fatalf("%d writes succeeded with quota 100 and 20-byte files", success)
+	}
+	used, err := m.WorkspaceUsage(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used > 100 {
+		t.Fatalf("workspace usage = %d, want <= 100", used)
 	}
 }

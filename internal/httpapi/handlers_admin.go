@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -34,8 +35,9 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Role     *string `json:"role"`
-		Password *string `json:"password"`
+		Role            *string `json:"role"`
+		Password        *string `json:"password"`
+		CurrentPassword string  `json:"current_password"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
@@ -51,19 +53,72 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var passwordHash *string
+	var finishPassword func(bool)
 	if body.Password != nil {
+		if target.ID == actor.ID {
+			// Match /api/me/password and rate-limit attempts to guess the
+			// administrator's current password through this endpoint too.
+			userKey := "pwa|" + strconv.FormatInt(actor.ID, 10)
+			ipKey := "pwip|" + s.clientIP(r)
+			okUser, waitUser := s.passwordLimiter.begin(userKey)
+			if !okUser {
+				secs := int(waitUser.Seconds()) + 1
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+				writeErr(w, http.StatusTooManyRequests, "too many attempts")
+				return
+			}
+			okIP, waitIP := s.passwordLimiter.begin(ipKey)
+			if !okIP {
+				s.passwordLimiter.finish(userKey, true)
+				secs := int(waitIP.Seconds()) + 1
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+				writeErr(w, http.StatusTooManyRequests, "too many attempts")
+				return
+			}
+			finishPassword = func(success bool) {
+				s.passwordLimiter.finish(userKey, success)
+				s.passwordLimiter.finish(ipKey, success)
+			}
+			if !s.acquireBcrypt(r.Context()) {
+				finishPassword(true)
+				return
+			}
+			valid := auth.CheckPassword(target.PasswordHash, body.CurrentPassword)
+			s.releaseBcrypt()
+			if !valid {
+				finishPassword(false)
+				writeErr(w, http.StatusBadRequest, "current password is incorrect")
+				return
+			}
+		}
 		if err := auth.ValidatePassword(*body.Password); err != nil {
+			if finishPassword != nil {
+				finishPassword(true)
+			}
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if !s.acquireBcrypt(r.Context()) {
+			if finishPassword != nil {
+				finishPassword(true)
+			}
+			return
+		}
 		hash, err := auth.HashPassword(*body.Password)
+		s.releaseBcrypt()
 		if err != nil {
+			if finishPassword != nil {
+				finishPassword(true)
+			}
 			writeErr(w, http.StatusInternalServerError, "hash failed")
 			return
 		}
 		passwordHash = &hash
 	}
 	if body.Role != nil && *body.Role != "admin" && *body.Role != "user" {
+		if finishPassword != nil {
+			finishPassword(true)
+		}
 		writeErr(w, http.StatusBadRequest, "role must be admin or user")
 		return
 	}
@@ -71,6 +126,9 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	s.adminMu.Lock()
 	ok, err := s.store.UpdateUserAtomic(id, body.Role, passwordHash, passwordHash != nil)
 	s.adminMu.Unlock()
+	if finishPassword != nil {
+		finishPassword(true)
+	}
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "user not found")
@@ -129,9 +187,18 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
-	accessEnabled, accessMaxTTL, _ := s.mgr.AccessPolicy()
+	accessEnabled, accessMaxTTL, err := s.mgr.AccessPolicy()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "database error")
+		return
+	}
+	allowRegister, err := s.allowRegister()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "database error")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"allow_register": s.allowRegister(),
+		"allow_register": allowRegister,
 		"network":        s.mgr.Network(),
 		"access": map[string]any{
 			"enabled": accessEnabled,
@@ -162,7 +229,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var networkMode string
+	networkMode := ""
 	if body.Network != nil {
 		networkMode = strings.TrimSpace(*body.Network)
 		if networkMode != "bridge" && networkMode != "none" {
@@ -200,7 +267,8 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	oldNetwork := s.mgr.Network()
+	// Persist settings that do not recreate the container first. A network
+	// failure must not roll back or prevent unrelated settings changes.
 	values := make(map[string]string)
 	if updateAccess {
 		for k, v := range sandbox.AccessPolicyValues(accessEnabled, accessMaxTTL) {
@@ -214,40 +282,54 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		values["allow_register"] = v
 	}
-	if body.Network != nil {
-		values[sandbox.NetworkSettingKey] = networkMode
-	}
-	// Persist every database-backed setting in one transaction so a partial
-	// failure cannot leave allow_register and the access policy inconsistent.
 	if len(values) > 0 {
 		if err := s.store.SetSettings(values); err != nil {
 			writeErr(w, http.StatusInternalServerError, "database error")
 			return
 		}
 	}
-	if body.Network != nil {
-		opCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 9*time.Minute)
-		defer cancel()
-		if err := s.mgr.ApplyNetwork(opCtx, networkMode); err != nil {
-			// Settings were committed; only the container operation failed.
-			// Revert the network setting and live mode, leaving the rest intact.
-			_ = s.store.SetSetting(sandbox.NetworkSettingKey, oldNetwork)
-			rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			_ = s.mgr.ApplyNetwork(rollbackCtx, oldNetwork)
-			rollbackCancel()
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
 	if updateAccess {
+		s.mgr.InvalidateAccessCache()
 		_ = s.store.AddAudit(&actor.ID, nil, "settings",
 			"access.enabled="+strconv.FormatBool(accessEnabled)+" access.max_ttl="+accessMaxTTL.String(), s.clientIP(r))
 	}
 	if body.AllowRegister != nil {
 		_ = s.store.AddAudit(&actor.ID, nil, "settings", "allow_register="+strconv.FormatBool(*body.AllowRegister), s.clientIP(r))
 	}
+
 	if body.Network != nil {
-		_ = s.store.AddAudit(&actor.ID, nil, "settings", "network="+networkMode, s.clientIP(r))
+		previousNetwork := s.mgr.Network()
+		changed := previousNetwork != networkMode
+		if changed {
+			opCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 9*time.Minute)
+			unlock := s.mgr.LockAdminOps()
+			err := s.mgr.ApplyNetwork(opCtx, networkMode)
+			unlock()
+			cancel()
+			if err != nil {
+				slog.Warn("network change failed; other settings were saved", "err", err, "network", networkMode)
+				writeErr(w, http.StatusBadGateway, "network change failed; other settings were saved")
+				return
+			}
+		}
+		// Persist even when the in-memory mode already matches; the database
+		// may still hold an older value after a failed previous write.
+		if err := s.store.SetSetting(sandbox.NetworkSettingKey, networkMode); err != nil {
+			if changed {
+				rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				unlock := s.mgr.LockAdminOps()
+				if rollbackErr := s.mgr.ApplyNetwork(rollbackCtx, previousNetwork); rollbackErr != nil {
+					slog.Error("network rollback failed after settings database error", "err", rollbackErr)
+				}
+				unlock()
+				rollbackCancel()
+			}
+			writeErr(w, http.StatusInternalServerError, "database error")
+			return
+		}
+		if changed {
+			_ = s.store.AddAudit(&actor.ID, nil, "settings", "network="+networkMode, s.clientIP(r))
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

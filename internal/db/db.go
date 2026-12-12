@@ -20,6 +20,19 @@ func Open(path string) (*Store, error) {
 		if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("database path must be a regular file")
 		}
+		// Check sidecars before sql.Open can follow them. SQLite creates WAL
+		// and SHM files during open, so a pre-existing symlink must be rejected
+		// before any connection is established.
+		for _, p := range []string{path, path + "-wal", path + "-shm"} {
+			if info, err := os.Lstat(p); err == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					return nil, fmt.Errorf("database sidecar must not be a symbolic link: %s", p)
+				}
+				if !info.Mode().IsRegular() {
+					return nil, fmt.Errorf("database sidecar must be a regular file: %s", p)
+				}
+			}
+		}
 	}
 	escaped := (&url.URL{Path: path}).EscapedPath()
 	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", escaped)
@@ -33,7 +46,10 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 	if path != "" {
-		_ = os.Chmod(path, 0o600)
+		if err := os.Chmod(path, 0o600); err != nil {
+			sqlDB.Close()
+			return nil, fmt.Errorf("restrict database file: %w", err)
+		}
 	}
 	s := &Store{db: sqlDB}
 	if err := s.migrate(); err != nil {
@@ -49,7 +65,10 @@ func Open(path string) (*Store, error) {
 				if info.Mode()&os.ModeSymlink != 0 {
 					return nil, fmt.Errorf("database sidecar must not be a symbolic link: %s", p)
 				}
-				_ = os.Chmod(p, 0o600)
+				if err := os.Chmod(p, 0o600); err != nil && !os.IsNotExist(err) {
+					sqlDB.Close()
+					return nil, fmt.Errorf("restrict database sidecar: %w", err)
+				}
 			}
 		}
 	}
@@ -63,6 +82,11 @@ func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) DB() *sql.DB { return s.db }
 
 func (s *Store) migrate() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("migrate begin: %w", err)
+	}
+	defer tx.Rollback()
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS users (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -78,6 +102,11 @@ func (s *Store) migrate() error {
 			created_at INTEGER NOT NULL,
 			expires_at INTEGER NOT NULL,
 			FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+		)`,
+		`CREATE TABLE IF NOT EXISTS session_owners (
+			session_id TEXT PRIMARY KEY,
+			user_id INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS mcp_keys (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -125,6 +154,7 @@ func (s *Store) migrate() error {
 			created_at INTEGER NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_keys_user ON mcp_keys(user_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_jobs_status_finished ON jobs(status, finished_at)`,
@@ -133,7 +163,7 @@ func (s *Store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_jobs_finished_at ON jobs(finished_at) WHERE status != 'running'`,
 	}
 	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
+		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
@@ -141,20 +171,18 @@ func (s *Store) migrate() error {
 		{"user_id", "INTEGER"},
 		{"key_id", "INTEGER"},
 	} {
-		if err := s.ensureColumn("jobs", col.name, col.definition); err != nil {
+		if err := ensureColumn(tx, "jobs", col.name, col.definition); err != nil {
 			return err
 		}
 	}
-	// This index references a column that older databases only get from the
-	// migration above, so it must run after ensureColumn.
-	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_jobs_user_created ON jobs(user_id, created_at)`); err != nil {
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_jobs_user_created ON jobs(user_id, created_at)`); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
-	return nil
+	return tx.Commit()
 }
 
-func (s *Store) ensureColumn(table, column, definition string) error {
-	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+func ensureColumn(tx *sql.Tx, table, column, definition string) error {
+	rows, err := tx.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return err
 	}
@@ -174,7 +202,7 @@ func (s *Store) ensureColumn(table, column, definition string) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, definition)); err != nil {
+	if _, err := tx.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, definition)); err != nil {
 		return fmt.Errorf("add column %s.%s: %w", table, column, err)
 	}
 	return nil

@@ -7,6 +7,7 @@ import (
 
 type loginEntry struct {
 	failures     int
+	inflight     int
 	firstFailure time.Time
 	blockedUntil time.Time
 }
@@ -56,6 +57,86 @@ func (l *loginLimiter) allow(key string) (bool, time.Duration) {
 		return false, e.blockedUntil.Sub(now)
 	}
 	return true, 0
+}
+
+// begin reserves one in-flight attempt. The check and the reservation happen
+// under the same lock, so concurrent requests cannot all pass the limit and
+// then spend bcrypt CPU in parallel. Call finish exactly once with the result.
+func (l *loginLimiter) begin(key string) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	e, ok := l.entries[key]
+	if !ok {
+		if len(l.entries) >= l.maxEntries {
+			l.evictOldestLocked(now)
+		}
+		e = &loginEntry{firstFailure: now}
+		l.entries[key] = e
+	}
+	if !e.blockedUntil.IsZero() && !e.blockedUntil.After(now) {
+		// The cooldown has expired. Start a fresh window instead of keeping
+		// the previous failure count, which would otherwise re-block the user
+		// for another full block period.
+		e.failures = 0
+		e.firstFailure = now
+		e.blockedUntil = time.Time{}
+	}
+	if e.blockedUntil.After(now) {
+		return false, e.blockedUntil.Sub(now)
+	}
+	if now.Sub(e.firstFailure) > l.window {
+		e.failures = 0
+		e.firstFailure = now
+	}
+	if e.failures+e.inflight >= l.max {
+		return false, l.block
+	}
+	e.inflight++
+	return true, 0
+}
+
+// finish releases an in-flight attempt. Failures count toward the window;
+// successful logins do not.
+func (l *loginLimiter) finish(key string, success bool) {
+	l.finishAttempt(key, success, false)
+}
+
+// finishCounted releases an in-flight attempt and counts it whether it
+// succeeded or failed. Registration uses this so successful account creation
+// also consumes the per-window budget.
+func (l *loginLimiter) finishCounted(key string, success bool) {
+	l.finishAttempt(key, success, true)
+}
+
+func (l *loginLimiter) finishAttempt(key string, success, count bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e, ok := l.entries[key]
+	if !ok {
+		return
+	}
+	if e.inflight > 0 {
+		e.inflight--
+	}
+	if success && !count {
+		return
+	}
+	now := l.now()
+	if !e.blockedUntil.IsZero() && !e.blockedUntil.After(now) {
+		e.failures = 0
+		e.firstFailure = now
+		e.blockedUntil = time.Time{}
+	}
+	if now.Sub(e.firstFailure) > l.window {
+		e.failures = 0
+		e.firstFailure = now
+		e.blockedUntil = time.Time{}
+	}
+	e.failures++
+	if e.failures >= l.max {
+		e.blockedUntil = now.Add(l.block)
+	}
 }
 
 func (l *loginLimiter) fail(key string) {

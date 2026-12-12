@@ -35,6 +35,9 @@ func (m *Manager) PrepareDownload(ctx context.Context, rel string) (string, bool
 	if err != nil {
 		return "", false, err
 	}
+	if err := m.ensureMountBoundary(name); err != nil {
+		return "", false, err
+	}
 	root, err := m.openWorkspaceRoot()
 	if err != nil {
 		return "", false, err
@@ -130,6 +133,14 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 		modTime time.Time
 	}
 	entries := make([]archiveEntry, 0, 64)
+	mounts, err := mountPointsChecked()
+	if err != nil {
+		return "", fmt.Errorf("read mount table: %w", err)
+	}
+	canonicalRoot := canonicalMountPath(wsRoot.Name())
+	if rel != "." && mountWithinCanonical(mounts, canonicalRoot, filepath.Join(canonicalRoot, rel)) {
+		return "", ErrCrossDevice
+	}
 	var total int64
 	err = fs.WalkDir(wsRoot.FS(), rel, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -139,6 +150,12 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 			return err
 		}
 		if p == rel {
+			return nil
+		}
+		if isMountPoint(mounts, filepath.Join(canonicalRoot, filepath.FromSlash(p))) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
@@ -164,11 +181,15 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 		archiveName := path.Join(base, filepath.ToSlash(child))
 		if info.IsDir() {
 			archiveName += "/"
-		} else {
+		}
+		// Count tar headers as well as file bodies. A directory tree full of
+		// empty entries otherwise has no byte budget at all.
+		total += int64(len(archiveName)) + maxArchiveBaseBytes
+		if !info.IsDir() {
 			total += info.Size()
-			if total > maxArchiveBytes {
-				return errors.New("directory exceeds archive size limit")
-			}
+		}
+		if total > maxArchiveBytes {
+			return errors.New("directory exceeds archive size limit")
 		}
 		entries = append(entries, archiveEntry{
 			path: p, name: archiveName, isDir: info.IsDir(),
@@ -184,20 +205,33 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 	// writing. cleanupArchives bounds archives already on disk; archiveReserved
 	// accounts for concurrent archives that have not been created yet.
 	m.archiveMu.Lock()
-	disk := m.cleanupArchives(rtRoot)
+	keepLimit := maxArchiveCount - m.archiveActive - 1
+	if keepLimit < 1 {
+		keepLimit = 1
+	}
+	disk, count := m.cleanupArchives(rtRoot, keepLimit)
+	if count+m.archiveActive >= maxArchiveCount {
+		m.archiveMu.Unlock()
+		return "", errors.New("too many archives; older archives could not be removed")
+	}
 	if disk+m.archiveReserved+total > maxArchiveTotalBytes {
 		m.archiveMu.Unlock()
 		return "", errors.New("archive storage limit exceeded")
 	}
 	m.archiveReserved += total
+	m.archiveActive++
 	m.archiveMu.Unlock()
 	defer func() {
 		m.archiveMu.Lock()
 		m.archiveReserved -= total
+		if m.archiveActive > 0 {
+			m.archiveActive--
+		}
 		m.archiveMu.Unlock()
 	}()
 
-	outName := path.Join("transfers", name)
+	outName := path.Join("transfers", ".at-archive-"+randomSuffix()+".tmp")
+	finalName := path.Join("transfers", name)
 	out, err := rtRoot.OpenFile(outName, os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
 	if err != nil {
 		return "", err
@@ -278,6 +312,10 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 		_ = rtRoot.Remove(outName)
 		return "", err
 	}
+	if err := rtRoot.Rename(outName, finalName); err != nil {
+		_ = rtRoot.Remove(outName)
+		return "", err
+	}
 	return name, nil
 }
 
@@ -301,10 +339,13 @@ func randomSuffix() string {
 	return token
 }
 
-func (m *Manager) cleanupArchives(root *os.Root) int64 {
+func (m *Manager) cleanupArchives(root *os.Root, retain int) (int64, int) {
+	if retain <= 0 || retain > maxArchiveCount {
+		retain = maxArchiveCount
+	}
 	dir, err := root.Open("transfers")
 	if err != nil {
-		return 0
+		return 0, maxArchiveCount
 	}
 	type archiveEntry struct {
 		name    string
@@ -312,17 +353,33 @@ func (m *Manager) cleanupArchives(root *os.Root) int64 {
 		size    int64
 	}
 	var entries []archiveEntry
+	scanned := 0
 	for {
 		batch, readErr := dir.ReadDir(256)
 		for _, e := range batch {
-			if !strings.HasSuffix(e.Name(), ".tar.gz") {
-				continue
+			scanned++
+			if scanned > maxRuntimeScanEntries {
+				_ = dir.Close()
+				return 0, maxArchiveCount
 			}
+			name := e.Name()
 			info, err := e.Info()
 			if err != nil || !info.Mode().IsRegular() {
 				continue
 			}
-			entries = append(entries, archiveEntry{name: e.Name(), modTime: info.ModTime(), size: info.Size()})
+			cutoff := time.Now().Add(-24 * time.Hour)
+			if strings.HasPrefix(name, ".at-archive-") && strings.HasSuffix(name, ".tmp") {
+				// Archive crashes and OOM kills can leave temporary files.
+				// They are never downloadable and can consume disk forever.
+				if info.ModTime().Before(cutoff) {
+					_ = root.Remove(path.Join("transfers", name))
+				}
+				continue
+			}
+			if !strings.HasSuffix(name, ".tar.gz") {
+				continue
+			}
+			entries = append(entries, archiveEntry{name: name, modTime: info.ModTime(), size: info.Size()})
 		}
 		if readErr != nil {
 			break
@@ -334,27 +391,49 @@ func (m *Manager) cleanupArchives(root *os.Root) int64 {
 	_ = dir.Close()
 
 	cutoff := time.Now().Add(-24 * time.Hour)
-	keep := entries[:0]
+	keep := make([]archiveEntry, 0, len(entries))
 	for _, e := range entries {
 		if e.modTime.Before(cutoff) {
-			_ = root.Remove(path.Join("transfers", e.name))
-			continue
+			if err := root.Remove(path.Join("transfers", e.name)); err == nil {
+				continue
+			}
 		}
+		// A failed removal still occupies disk and must stay in the budget.
 		keep = append(keep, e)
 	}
 	sort.Slice(keep, func(i, j int) bool { return keep[i].modTime.Before(keep[j].modTime) })
-	for len(keep) > maxArchiveCount {
-		_ = root.Remove(path.Join("transfers", keep[0].name))
-		keep = keep[1:]
+	for len(keep) > retain {
+		compacted := false
+		for i := 0; i < len(keep) && len(keep) > retain; {
+			if err := root.Remove(path.Join("transfers", keep[i].name)); err == nil {
+				keep = append(keep[:i], keep[i+1:]...)
+				compacted = true
+				continue
+			}
+			i++
+		}
+		if !compacted {
+			break
+		}
 	}
 	total := int64(0)
 	for _, a := range keep {
 		total += a.size
 	}
 	for total > maxArchiveTotalBytes && len(keep) > 0 {
-		total -= keep[0].size
-		_ = root.Remove(path.Join("transfers", keep[0].name))
-		keep = keep[1:]
+		compacted := false
+		for i := 0; i < len(keep) && total > maxArchiveTotalBytes; {
+			if err := root.Remove(path.Join("transfers", keep[i].name)); err == nil {
+				total -= keep[i].size
+				keep = append(keep[:i], keep[i+1:]...)
+				compacted = true
+				continue
+			}
+			i++
+		}
+		if !compacted {
+			break
+		}
 	}
-	return total
+	return total, len(keep)
 }

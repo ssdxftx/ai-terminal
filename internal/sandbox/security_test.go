@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -113,6 +114,20 @@ func TestReadFileHardLimit(t *testing.T) {
 	}
 	if len(content) != maxReadBytes || !truncated || size != int64(len(big)) {
 		t.Fatalf("len=%d truncated=%v size=%d", len(content), truncated, size)
+	}
+}
+
+func TestWriteFileFromExclusiveRefusesExisting(t *testing.T) {
+	m := newTestManager(t)
+	if err := m.WriteFile("keep.txt", "old"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.WriteFileFromExclusive("keep.txt", strings.NewReader("new"), 16); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("expected ErrAlreadyExists, got %v", err)
+	}
+	content, _, _, err := m.ReadFile("keep.txt", 16)
+	if err != nil || content != "old" {
+		t.Fatalf("existing file was modified: %q %v", content, err)
 	}
 }
 

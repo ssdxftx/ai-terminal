@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -52,6 +53,16 @@ func (s *Server) csrf(next http.Handler) http.Handler {
 			if header == "" || !auth.ConstantTimeEqual(header, token) {
 				writeErr(w, http.StatusForbidden, "invalid csrf token")
 				return
+			}
+			// SameSite+Lax and the double-submit cookie are the primary
+			// defense. Reject an Origin from another host as defense in depth
+			// when the browser provides one.
+			if origin := r.Header.Get("Origin"); origin != "" {
+				u, err := url.Parse(origin)
+				if err != nil || u.User != nil || !s.originAllowed(r, u) {
+					writeErr(w, http.StatusForbidden, "cross-origin request rejected")
+					return
+				}
 			}
 		}
 		next.ServeHTTP(w, r)
@@ -121,4 +132,36 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 			"ip", s.clientIP(r),
 		)
 	})
+}
+
+// originAllowed accepts the request Host, the configured public origin, and
+// the first X-Forwarded-Host value when the immediate peer is a trusted
+// proxy. Comparing only r.Host breaks deployments where nginx rewrites Host.
+func (s *Server) originAllowed(r *http.Request, u *url.URL) bool {
+	if u.Host == "" {
+		return false
+	}
+	public, _ := url.Parse(s.cfg.PublicBaseURL)
+	if strings.EqualFold(u.Host, r.Host) {
+		if r.TLS == nil && public != nil && strings.EqualFold(public.Host, r.Host) && public.Scheme != "" {
+			return strings.EqualFold(u.Scheme, public.Scheme)
+		}
+		return u.Scheme == "http" || u.Scheme == "https"
+	}
+	if public != nil && public.Host != "" && strings.EqualFold(u.Host, public.Host) {
+		return public.Scheme == "" || strings.EqualFold(u.Scheme, public.Scheme)
+	}
+	if s.cfg.TrustedProxies != nil && s.cfg.TrustedProxies.Trusts(r.RemoteAddr) {
+		forwarded := r.Header.Get("X-Forwarded-Host")
+		if i := strings.IndexByte(forwarded, ','); i >= 0 {
+			forwarded = forwarded[:i]
+		}
+		if strings.TrimSpace(forwarded) != "" && strings.EqualFold(u.Host, strings.TrimSpace(forwarded)) {
+			proto := r.Header.Get("X-Forwarded-Proto")
+			if proto == "" || strings.EqualFold(u.Scheme, strings.TrimSpace(proto)) {
+				return true
+			}
+		}
+	}
+	return false
 }

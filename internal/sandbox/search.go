@@ -20,6 +20,7 @@ const (
 	maxSearchTextBytes   = 512
 	maxSearchResultBytes = 2 << 20
 	maxSearchFiles       = 20000
+	maxSearchEntries     = 100000
 	maxSearchTotalBytes  = 256 << 20
 )
 
@@ -52,6 +53,14 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 		return nil, false, err
 	}
 	defer root.Close()
+	mounts, err := mountPointsChecked()
+	if err != nil {
+		return nil, false, fmt.Errorf("read mount table: %w", err)
+	}
+	canonicalRoot := canonicalMountPath(root.Name())
+	if name != "." && mountWithinCanonical(mounts, canonicalRoot, filepath.Join(canonicalRoot, name)) {
+		return nil, false, ErrCrossDevice
+	}
 	info, err := root.Lstat(name)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -65,10 +74,16 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 	if max <= 0 || max > 500 {
 		max = 100
 	}
+	if glob != "" {
+		if _, err := filepath.Match(glob, "x"); err != nil {
+			return nil, false, fmt.Errorf("invalid glob: %w", err)
+		}
+	}
 	var hits []SearchHit
 	truncated := false
 	resultBytes := 0
 	scannedFiles := 0
+	scannedEntries := 0
 	scannedBytes := int64(0)
 	// Reuse the scanner's initial buffer across files. Allocating a fresh
 	// 64 KiB buffer for every one of up to 20,000 files dominates search
@@ -87,18 +102,22 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 			return true, nil
 		}
 		defer f.Close()
-		if !fi.Mode().IsRegular() || fi.Size() > maxSearchFileBytes {
+		if !fi.Mode().IsRegular() {
 			return true, nil
 		}
+		// Charge only bytes actually read. Charging the full file size before
+		// the read made the current file consume its own budget twice.
 		scannedFiles++
+		if scannedFiles > maxSearchFiles || scannedBytes >= maxSearchTotalBytes {
+			truncated = true
+			return false, nil
+		}
+		if fi.Size() > maxSearchFileBytes {
+			return true, nil
+		}
 		var head [8192]byte
 		n, _ := f.Read(head[:])
 		if bytes.Contains(head[:n], []byte{0}) {
-			scannedBytes += int64(n)
-			if scannedBytes >= maxSearchTotalBytes {
-				truncated = true
-				return false, nil
-			}
 			return true, nil
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -148,14 +167,17 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 		}
 		if err := scanner.Err(); err != nil {
 			if errors.Is(err, bufio.ErrTooLong) {
+				// A single very long line should only skip this file. Stopping
+				// the whole walk would let one file hide every later match.
 				truncated = true
-				return false, nil
+				return true, nil
 			}
 			return false, err
 		}
 		return true, nil
 	}
 	if !info.IsDir() {
+		scannedEntries = 1
 		if _, err := searchFile(name); err != nil {
 			return nil, false, err
 		}
@@ -167,6 +189,17 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if p != name && isMountPoint(mounts, filepath.Join(canonicalRoot, filepath.FromSlash(p))) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		scannedEntries++
+		if scannedEntries > maxSearchEntries {
+			truncated = true
+			return io.EOF
 		}
 		if d.IsDir() {
 			switch d.Name() {

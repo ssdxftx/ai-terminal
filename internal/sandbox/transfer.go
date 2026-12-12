@@ -23,18 +23,38 @@ var (
 func (m *Manager) signingSecret() (string, error) {
 	m.secretMu.Lock()
 	defer m.secretMu.Unlock()
+	if m.secretValid && time.Since(m.secretAt) < 5*time.Minute {
+		return m.secretValue, nil
+	}
 	secret, err := m.store.GetSetting(signingSecretKey, "")
 	if err != nil {
 		return "", err
 	}
-	if secret != "" {
-		return secret, nil
+	if secret == "" {
+		candidate, err := auth.RandomID(32)
+		if err != nil {
+			return "", err
+		}
+		secret, err = m.store.GetOrCreateSetting(signingSecretKey, candidate)
+		if err != nil {
+			return "", err
+		}
 	}
-	candidate, err := auth.RandomID(32)
-	if err != nil {
-		return "", err
-	}
-	return m.store.GetOrCreateSetting(signingSecretKey, candidate)
+	m.secretValue = secret
+	m.secretAt = time.Now()
+	m.secretValid = true
+	return secret, nil
+}
+
+// InvalidateAccessCache drops cached access-policy and signing settings after
+// an administrator changes them.
+func (m *Manager) InvalidateAccessCache() {
+	m.accessMu.Lock()
+	m.accessValid = false
+	m.accessMu.Unlock()
+	m.secretMu.Lock()
+	m.secretValid = false
+	m.secretMu.Unlock()
 }
 
 func (m *Manager) sign(action, rel string, exp int64) (string, error) {
@@ -50,7 +70,7 @@ func (m *Manager) sign(action, rel string, exp int64) (string, error) {
 
 // SignTransfer returns an expiry and signature for a path.
 func (m *Manager) SignTransfer(action, rel string, ttl time.Duration) (int64, string, error) {
-	if action != "up" && action != "down" && action != "view" && action != "site" && action != "archive" {
+	if action != "up" && action != "upnew" && action != "down" && action != "view" && action != "site" && action != "archive" {
 		return 0, "", fmt.Errorf("invalid transfer action %q", action)
 	}
 	exp := time.Now().Add(ttl).Unix()
@@ -83,10 +103,8 @@ func (m *Manager) SignSite(rel string, ttl time.Duration) (string, int64, error)
 
 // VerifySite validates a static site token and returns its directory.
 func (m *Manager) VerifySite(token string) (string, int64, error) {
-	if enabled, _, err := m.AccessPolicy(); err != nil {
-		return "", 0, err
-	} else if !enabled {
-		return "", 0, ErrAccessDisabled
+	if len(token) > 8192 {
+		return "", 0, ErrSignatureInvalid
 	}
 	b, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
@@ -98,6 +116,13 @@ func (m *Manager) VerifySite(token string) (string, int64, error) {
 	}
 	if t.Path == "" || time.Now().Unix() > t.Exp {
 		return "", 0, ErrSignatureInvalid
+	}
+	enabled, _, err := m.AccessPolicy()
+	if err != nil {
+		return "", 0, err
+	}
+	if !enabled {
+		return "", 0, ErrAccessDisabled
 	}
 	want, err := m.sign("site", t.Path, t.Exp)
 	if err != nil {
@@ -111,15 +136,16 @@ func (m *Manager) VerifySite(token string) (string, int64, error) {
 
 // VerifyTransfer validates a signature produced by SignTransfer.
 func (m *Manager) VerifyTransfer(action, rel string, exp int64, sig string) error {
+	// Reject expired links before touching the database or HMAC cache.
+	if time.Now().Unix() > exp {
+		return ErrSignatureInvalid
+	}
 	enabled, _, err := m.AccessPolicy()
 	if err != nil {
 		return err
 	}
 	if !enabled {
 		return ErrAccessDisabled
-	}
-	if time.Now().Unix() > exp {
-		return ErrSignatureInvalid
 	}
 	want, err := m.sign(action, rel, exp)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -68,7 +69,7 @@ func main() {
 			logger.Error("docker socket is accessible to local commands; do not mount it in local mode or restrict its permissions", "socket", path)
 			os.Exit(1)
 		}
-		for _, path := range []string{"/var/run/docker.sock", "/run/docker.sock"} {
+		for _, path := range dockerSocketPaths() {
 			if _, err := os.Stat(path); err == nil {
 				logger.Error("docker socket must not be mounted in local mode; remove the mount or use the Docker runtime", "socket", path)
 				os.Exit(1)
@@ -122,20 +123,35 @@ func main() {
 		IdleTimeout:  120 * time.Second,
 	}
 
+	serveErr := make(chan error, 1)
 	go func() {
 		logger.Info("server listening", "addr", cfg.ListenAddr, "data", cfg.DataDir)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		serveErr <- srv.ListenAndServe()
+	}()
+
+	var fatalServeErr error
+	select {
+	case <-ctx.Done():
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fatalServeErr = err
 			logger.Error("http server", "err", err)
 			stop()
 		}
-	}()
-
-	<-ctx.Done()
+	}
 	logger.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	// Close long-lived MCP/SSE streams first so srv.Shutdown is not forced to
+	// wait for them until the deadline.
+	if err := mcpSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
+		logger.Warn("mcp shutdown", "err", err)
+	}
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Error("shutdown", "err", err)
+	}
+	if fatalServeErr != nil {
+		os.Exit(1)
 	}
 }
 
@@ -147,11 +163,22 @@ func hasNoSuid(path string) bool {
 	return st.Flags&unix.ST_NOSUID != 0
 }
 
+func dockerSocketPaths() []string {
+	paths := []string{"/var/run/docker.sock", "/run/docker.sock"}
+	if host := strings.TrimSpace(os.Getenv("DOCKER_HOST")); strings.HasPrefix(host, "unix://") {
+		path := strings.TrimPrefix(host, "unix://")
+		if path != "" {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
 func sandboxDockerSocketAccess(uid, gid int, groups []int) (string, bool) {
 	if uid <= 0 || gid <= 0 {
 		return "", false
 	}
-	for _, path := range []string{"/var/run/docker.sock", "/run/docker.sock"} {
+	for _, path := range dockerSocketPaths() {
 		info, err := os.Stat(path)
 		if err != nil || info.Mode()&os.ModeSocket == 0 {
 			continue

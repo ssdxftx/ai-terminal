@@ -58,13 +58,13 @@ func TestParseMemory(t *testing.T) {
 
 func TestResolveRejectsEscape(t *testing.T) {
 	m := newTestManager(t)
-	if _, err := m.Resolve("../../etc/passwd"); err == nil {
+	if _, err := m.resolve("../../etc/passwd"); err == nil {
 		t.Fatal("expected escape rejection")
 	}
-	if _, err := m.Resolve("/workspace/../outside"); err == nil {
+	if _, err := m.resolve("/workspace/../outside"); err == nil {
 		t.Fatal("expected escape rejection for /workspace/..")
 	}
-	abs, err := m.Resolve("/workspace/sub/file.txt")
+	abs, err := m.resolve("/workspace/sub/file.txt")
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -234,7 +234,7 @@ func TestCleanupArchivesIgnoresNonRegular(t *testing.T) {
 	if err := os.Chtimes(fifo, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
-	m.cleanupArchives(root)
+	m.cleanupArchives(root, maxArchiveCount)
 	if _, err := os.Lstat(fifo); err != nil {
 		t.Fatalf("non-regular archive should remain: %v", err)
 	}

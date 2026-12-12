@@ -177,3 +177,8 @@
 
 # AI Terminal runtime data
 /data/
+
+# SQLite databases created with a custom AT_DB_PATH
+*.db
+*.db-wal
+*.db-shm

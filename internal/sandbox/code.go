@@ -37,12 +37,16 @@ func (m *Manager) RunCode(ctx context.Context, language, code string, timeout ti
 	if err := m.ensureRuntimeDirs(); err != nil {
 		return nil, err
 	}
-	name := "tmp/run-" + id + ext
-	if err := m.writeRuntime(name, []byte(code), 0o644); err != nil {
+	name := ".tmp/run-" + id + ext
+	// The script must be readable by the sandbox user. The runtime tmp
+	// directory is control-process private, so keep run_code scripts in a
+	// dedicated workspace directory that already has the right ownership for
+	// both local and Docker runtimes.
+	if _, err := m.writeFileAtomic(name, strings.NewReader(code), 1<<20, false); err != nil {
 		return nil, err
 	}
-	defer func() { _ = m.removeRuntime(name) }()
-	containerPath := m.runtimeExecDir() + "/" + name
+	defer func() { _ = m.Delete(name) }()
+	containerPath := m.workspaceExecDir() + "/" + name
 	res, err := m.Exec(ctx, fmt.Sprintf("%s %s", runner, shellQuote(containerPath)), timeout)
 	if err != nil {
 		return nil, err

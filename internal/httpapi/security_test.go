@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -89,6 +90,22 @@ func TestEmptyPermissionsGrantNothing(t *testing.T) {
 	}
 	if created.Key.Permissions != 0 || len(created.Key.PermissionKeys) != 0 {
 		t.Fatalf("empty permissions granted %+v", created.Key)
+	}
+	var listed struct {
+		Keys []struct {
+			PermissionKeys json.RawMessage `json:"permission_keys"`
+		} `json:"keys"`
+	}
+	resp = env.do(t, "GET", "/api/keys", nil, &listed)
+	if resp.StatusCode != http.StatusOK || len(listed.Keys) != 1 {
+		t.Fatalf("list keys status=%d keys=%d", resp.StatusCode, len(listed.Keys))
+	}
+	if string(listed.Keys[0].PermissionKeys) != "[]" {
+		t.Fatalf("permission_keys JSON = %s, want []", listed.Keys[0].PermissionKeys)
+	}
+	resp = env.do(t, "PATCH", fmt.Sprintf("/api/keys/%d", created.Key.ID), map[string]any{}, nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty key update status = %d, want 400", resp.StatusCode)
 	}
 
 	resp = env.do(t, "POST", "/api/keys", map[string]any{"name": "reset", "permissions": []string{"container_reset"}}, nil)

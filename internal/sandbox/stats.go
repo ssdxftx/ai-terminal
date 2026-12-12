@@ -16,6 +16,7 @@ type Stats struct {
 	NetRx      int64   `json:"net_rx"`
 	NetTx      int64   `json:"net_tx"`
 	PIDs       int64   `json:"pids"`
+	Scope      string  `json:"scope,omitempty"`
 }
 
 // Stats collects CPU, memory, network and PID usage for the sandbox.

@@ -33,6 +33,32 @@ func (s *Store) CountAdmins() (int, error) {
 	return n, err
 }
 
+// CreateFirstUser inserts the first account as administrator only when the
+// users table is still empty. The INSERT ... SELECT is atomic across processes
+// sharing the SQLite database, so two instances cannot both create an admin.
+func (s *Store) CreateFirstUser(username, passwordHash string) (*User, bool, error) {
+	username = strings.TrimSpace(username)
+	now := time.Now().Unix()
+	res, err := s.db.Exec(`INSERT INTO users(username, password_hash, role, created_at)
+		SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM users)`,
+		username, passwordHash, "admin", now)
+	if err != nil {
+		return nil, false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, false, err
+	}
+	if n == 0 {
+		return nil, false, nil
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, false, err
+	}
+	return &User{ID: id, Username: username, PasswordHash: passwordHash, Role: "admin", CreatedAt: now}, true, nil
+}
+
 // CreateUser inserts a new account and returns it.
 func (s *Store) CreateUser(username, passwordHash, role string) (*User, error) {
 	username = strings.TrimSpace(username)
@@ -102,12 +128,6 @@ func (s *Store) ListUsers() ([]*User, error) {
 	return out, rows.Err()
 }
 
-// UpdateUserRole changes an account role.
-func (s *Store) UpdateUserRole(id int64, role string) error {
-	_, err := s.db.Exec(`UPDATE users SET role = ? WHERE id = ?`, role, id)
-	return err
-}
-
 // TouchLastLogin records the last successful login time.
 func (s *Store) TouchLastLogin(id int64) error {
 	_, err := s.db.Exec(`UPDATE users SET last_login_at = ? WHERE id = ?`, time.Now().Unix(), id)
@@ -133,15 +153,23 @@ func (s *Store) UpdateUserAtomic(id int64, role, passwordHash *string, clearSess
 	}
 	if role != nil {
 		if currentRole == "admin" && *role == "user" {
-			var admins int
-			if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&admins); err != nil {
+			// Prevent the last admin demotion in the same write statement.
+			// Two instances demoting different admins are serialized by SQLite
+			// and the second one observes zero remaining admins.
+			res, err := tx.Exec(`UPDATE users SET role = 'user'
+				WHERE id = ? AND role = 'admin'
+				  AND (SELECT COUNT(*) FROM users WHERE role = 'admin' AND id <> ?) > 0`, id, id)
+			if err != nil {
 				return false, err
 			}
-			if admins <= 1 {
+			n, err := res.RowsAffected()
+			if err != nil {
+				return false, err
+			}
+			if n == 0 {
 				return false, nil
 			}
-		}
-		if _, err := tx.Exec(`UPDATE users SET role = ? WHERE id = ?`, *role, id); err != nil {
+		} else if _, err := tx.Exec(`UPDATE users SET role = ? WHERE id = ?`, *role, id); err != nil {
 			return false, err
 		}
 	}
@@ -153,16 +181,13 @@ func (s *Store) UpdateUserAtomic(id int64, role, passwordHash *string, clearSess
 			if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
 				return false, err
 			}
+			if _, err := tx.Exec(`DELETE FROM mcp_keys WHERE user_id = ?`, id); err != nil {
+				return false, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
 	return true, nil
-}
-
-// SetPassword updates the password hash of an account.
-func (s *Store) SetPassword(id int64, hash string) error {
-	_, err := s.db.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, hash, id)
-	return err
 }

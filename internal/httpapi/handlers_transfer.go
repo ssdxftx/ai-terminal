@@ -93,7 +93,7 @@ func (s *Server) handleTransferDownload(w http.ResponseWriter, r *http.Request) 
 			writeErr(w, http.StatusNotFound, "file not found")
 			return
 		}
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeErr(w, http.StatusBadRequest, "file is unavailable")
 		return
 	}
 	defer file.Close()
@@ -101,6 +101,7 @@ func (s *Server) handleTransferDownload(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Content-Disposition", contentDisposition("attachment", fi.Name()))
 	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+	setNoStore(w)
 	rc := http.NewResponseController(w)
 	_, _ = io.Copy(&idleResponseWriter{ResponseWriter: w, rc: rc, timeout: transferIdleTimeout}, file)
 }
@@ -123,7 +124,7 @@ func (s *Server) handleTransferArchive(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "archive not found")
 			return
 		}
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeErr(w, http.StatusBadRequest, "archive is unavailable")
 		return
 	}
 	defer file.Close()
@@ -131,8 +132,48 @@ func (s *Server) handleTransferArchive(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Content-Disposition", contentDisposition("attachment", fi.Name()))
 	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+	setNoStore(w)
 	rc := http.NewResponseController(w)
 	_, _ = io.Copy(&idleResponseWriter{ResponseWriter: w, rc: rc, timeout: transferIdleTimeout}, file)
+}
+
+func (s *Server) acquireUpload(ip string) bool {
+	s.uploadMu.Lock()
+	defer s.uploadMu.Unlock()
+	if s.uploadPerIP == nil {
+		s.uploadPerIP = make(map[string]int)
+	}
+	if len(s.uploadPerIP) > 10000 {
+		for key, n := range s.uploadPerIP {
+			if n == 0 {
+				delete(s.uploadPerIP, key)
+			}
+		}
+		if len(s.uploadPerIP) > 10000 {
+			return false
+		}
+	}
+	if s.uploadPerIP[ip] >= 2 {
+		return false
+	}
+	select {
+	case s.uploadSem <- struct{}{}:
+		s.uploadPerIP[ip]++
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) releaseUpload(ip string) {
+	<-s.uploadSem
+	s.uploadMu.Lock()
+	if s.uploadPerIP[ip] > 1 {
+		s.uploadPerIP[ip]--
+	} else {
+		delete(s.uploadPerIP, ip)
+	}
+	s.uploadMu.Unlock()
 }
 
 func (s *Server) handleTransferUpload(w http.ResponseWriter, r *http.Request) {
@@ -143,17 +184,20 @@ func (s *Server) handleTransferUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid expiry")
 		return
 	}
-	if err := s.mgr.VerifyTransfer("up", rel, exp, q.Get("sig")); err != nil {
+	action := "up"
+	if q.Get("mode") == "new" {
+		action = "upnew"
+	}
+	if err := s.mgr.VerifyTransfer(action, rel, exp, q.Get("sig")); err != nil {
 		writeErr(w, http.StatusForbidden, "invalid or expired signature")
 		return
 	}
-	select {
-	case s.uploadSem <- struct{}{}:
-		defer func() { <-s.uploadSem }()
-	default:
+	ip := s.clientIP(r)
+	if !s.acquireUpload(ip) {
 		writeErr(w, http.StatusTooManyRequests, "too many concurrent uploads")
 		return
 	}
+	defer s.releaseUpload(ip)
 	defer r.Body.Close()
 	rc := http.NewResponseController(w)
 	src := &idleReader{
@@ -161,14 +205,23 @@ func (s *Server) handleTransferUpload(w http.ResponseWriter, r *http.Request) {
 		rc:      rc,
 		timeout: transferIdleTimeout,
 	}
-	written, err := s.mgr.WriteFileFrom(rel, src, maxUploadBytes)
+	var written int64
+	if action == "upnew" {
+		written, err = s.mgr.WriteFileFromExclusive(rel, src, maxUploadBytes)
+	} else {
+		written, err = s.mgr.WriteFileFrom(rel, src, maxUploadBytes)
+	}
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) || strings.Contains(err.Error(), "exceeds") {
 			writeErr(w, http.StatusRequestEntityTooLarge, "upload too large")
 			return
 		}
-		writeErr(w, http.StatusBadRequest, err.Error())
+		if errors.Is(err, sandbox.ErrAlreadyExists) {
+			writeErr(w, http.StatusConflict, "file already exists")
+			return
+		}
+		writeErr(w, http.StatusBadRequest, "upload failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bytes": written, "path": rel})
@@ -202,6 +255,12 @@ func previewContentType(name string) (string, bool) {
 		return "text/plain; charset=utf-8", true
 	}
 	return "application/octet-stream", false
+}
+
+func setNoStore(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store, private")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
 }
 
 func setPreviewHeaders(w http.ResponseWriter, name, ctype string, inline bool) {
@@ -240,7 +299,7 @@ func (s *Server) handleTransferPreview(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "file not found")
 			return
 		}
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeErr(w, http.StatusBadRequest, "file is unavailable")
 		return
 	}
 	defer f.Close()

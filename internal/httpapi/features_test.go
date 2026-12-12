@@ -148,6 +148,32 @@ func TestDirectoryArchiveDownload(t *testing.T) {
 	}
 }
 
+func TestDownloadResponseNoStore(t *testing.T) {
+	env := newTestEnv(t)
+	if err := os.WriteFile(filepath.Join(env.cfg.SandboxWorkspace, "secret.txt"), []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exp, sig, err := env.mgr.SignTransfer("down", "secret.txt", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := url.Values{}
+	q.Set("path", "secret.txt")
+	q.Set("exp", strconv.FormatInt(exp, 10))
+	q.Set("sig", sig)
+	resp, err := env.client.Get(env.srv.URL + "/transfer/download?" + q.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("Cache-Control = %q", cc)
+	}
+}
+
 func TestDownloadSignatureCannotOpenArchive(t *testing.T) {
 	env := newTestEnv(t)
 	dir := filepath.Join(env.cfg.SandboxWorkspace, "project")

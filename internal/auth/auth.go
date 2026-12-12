@@ -7,7 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
-	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -28,23 +28,28 @@ var (
 // ValidateUsername checks username format.
 func ValidateUsername(name string) error {
 	name = strings.TrimSpace(name)
-	if len(name) < MinUsernameLen || len(name) > MaxUsernameLen {
+	if utf8.RuneCountInString(name) < MinUsernameLen || utf8.RuneCountInString(name) > MaxUsernameLen {
 		return ErrUsernameInvalid
 	}
+	// Restrict usernames to ASCII so visually confusable Unicode names cannot
+	// impersonate an administrator.
 	for _, r := range name {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '-' || r == '_' {
-			continue
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.' || r == '-' || r == '_':
+		default:
+			return ErrUsernameInvalid
 		}
-		return ErrUsernameInvalid
 	}
 	return nil
 }
 
 // ValidatePassword checks password strength.
 func ValidatePassword(pw string) error {
-	if len(pw) < MinPasswordLen {
+	if utf8.RuneCountInString(pw) < MinPasswordLen {
 		return ErrPasswordWeak
 	}
+	// bcrypt truncates at 72 bytes, so this bound stays byte-based.
 	if len(pw) > MaxPasswordLen {
 		return ErrPasswordTooLong
 	}

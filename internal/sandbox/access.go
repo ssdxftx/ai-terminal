@@ -21,6 +21,13 @@ var ErrAccessDisabled = errors.New("temporary access is disabled by the administ
 
 // AccessPolicy returns whether signed links are enabled and the maximum TTL.
 func (m *Manager) AccessPolicy() (bool, time.Duration, error) {
+	m.accessMu.Lock()
+	if m.accessValid && time.Since(m.accessAt) < 5*time.Second {
+		enabled, maxTTL := m.accessEnabled, m.accessMaxTTL
+		m.accessMu.Unlock()
+		return enabled, maxTTL, nil
+	}
+	m.accessMu.Unlock()
 	enabled := true
 	if v, err := m.store.GetSetting(accessEnabledKey, ""); err != nil {
 		return false, 0, err
@@ -41,6 +48,12 @@ func (m *Manager) AccessPolicy() (bool, time.Duration, error) {
 	if maxTTL > maxAccessTTL {
 		maxTTL = maxAccessTTL
 	}
+	m.accessMu.Lock()
+	m.accessEnabled = enabled
+	m.accessMaxTTL = maxTTL
+	m.accessAt = time.Now()
+	m.accessValid = true
+	m.accessMu.Unlock()
 	return enabled, maxTTL, nil
 }
 
@@ -69,7 +82,11 @@ func (m *Manager) SetAccessPolicy(enabled bool, maxTTL time.Duration) error {
 	if err := m.ValidateAccessPolicy(maxTTL); err != nil {
 		return err
 	}
-	return m.store.SetSettings(AccessPolicyValues(enabled, maxTTL))
+	if err := m.store.SetSettings(AccessPolicyValues(enabled, maxTTL)); err != nil {
+		return err
+	}
+	m.InvalidateAccessCache()
+	return nil
 }
 
 // ClampAccessTTL applies the administrator policy to a requested link TTL.

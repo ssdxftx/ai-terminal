@@ -1,6 +1,9 @@
 package db
 
-import "time"
+import (
+	"time"
+	"unicode/utf8"
+)
 
 // AuditLog is a single recorded event.
 type AuditLog struct {
@@ -15,9 +18,26 @@ type AuditLog struct {
 
 // AddAudit appends an audit event.
 func (s *Store) AddAudit(userID, keyID *int64, action, detail, ip string) error {
+	action = truncateBytes(action, 128)
+	detail = truncateBytes(detail, 4096)
+	ip = truncateBytes(ip, 128)
 	_, err := s.db.Exec(`INSERT INTO audit_logs(user_id, key_id, action, detail, ip, created_at) VALUES(?,?,?,?,?,?)`,
 		userID, keyID, action, detail, ip, time.Now().Unix())
 	return err
+}
+
+func truncateBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	if n <= 0 {
+		return ""
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // DeleteAuditBefore removes audit rows older than the given unix time.

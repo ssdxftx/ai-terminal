@@ -46,6 +46,17 @@ func (m *Manager) runtimeDirPerm() os.FileMode {
 	return runtimeDirPerm
 }
 
+func (m *Manager) runtimeSubdirPerm(name string) os.FileMode {
+	switch name {
+	case "transfers":
+		return 0o700
+	case "tmp":
+		return 0o750
+	default:
+		return m.runtimeDirPerm()
+	}
+}
+
 // workspaceDirPerm gives local commands write access to server-created files
 // through a shared setgid group.
 func (m *Manager) workspaceDirPerm() os.FileMode {
@@ -68,16 +79,13 @@ func (m *Manager) jobsDir() string {
 
 func (m *Manager) ensureRuntimeDirs() error {
 	base := m.runtimeRootDir()
-	if m.runtimeReady.Load() {
-		ok := false
-		if info, err := os.Lstat(base); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-			ok = true
-			for _, name := range []string{"jobs", "sessions", "transfers", "tmp"} {
-				sub, err := os.Lstat(filepath.Join(base, name))
-				if err != nil || !sub.IsDir() || sub.Mode()&os.ModeSymlink != 0 {
-					ok = false
-					break
-				}
+	if m.runtimeReady.Load() && !m.runtimeBaseNeedsRepair(base) {
+		ok := true
+		for _, name := range []string{"jobs", "sessions", "transfers", "tmp"} {
+			sub, err := os.Lstat(filepath.Join(base, name))
+			if err != nil || !sub.IsDir() || sub.Mode()&os.ModeSymlink != 0 {
+				ok = false
+				break
 			}
 		}
 		if ok {
@@ -85,7 +93,7 @@ func (m *Manager) ensureRuntimeDirs() error {
 		}
 		m.runtimeReady.Store(false)
 	}
-	if err := os.MkdirAll(base, 0o750); err != nil {
+	if err := os.MkdirAll(base, m.runtimeDirPerm().Perm()); err != nil {
 		return fmt.Errorf("create runtime dir: %w", err)
 	}
 	if info, err := os.Lstat(base); err != nil {
@@ -93,29 +101,113 @@ func (m *Manager) ensureRuntimeDirs() error {
 	} else if info.Mode()&os.ModeSymlink != 0 {
 		return errors.New("runtime dir must not be a symbolic link")
 	}
+	if err := m.prepareRuntimeBase(base); err != nil {
+		return fmt.Errorf("prepare runtime dir: %w", err)
+	}
 	root, err := os.OpenRoot(base)
 	if err != nil {
 		return fmt.Errorf("open runtime dir: %w", err)
 	}
 	defer root.Close()
-	for _, name := range []string{"jobs", "sessions", "transfers", "tmp"} {
-		if err := root.MkdirAll(name, m.runtimeDirPerm().Perm()); err != nil {
-			return fmt.Errorf("create runtime subdir %s: %w", name, err)
+	for _, item := range []struct {
+		name string
+		perm os.FileMode
+	}{
+		{"jobs", m.runtimeSubdirPerm("jobs")},
+		{"sessions", m.runtimeSubdirPerm("sessions")},
+		// Archives and internal temporaries are control-process state. The
+		// sandbox never needs to write them, so keep them private even in
+		// local mode. Docker additionally mounts transfers read-only.
+		{"transfers", m.runtimeSubdirPerm("transfers")},
+		{"tmp", m.runtimeSubdirPerm("tmp")},
+	} {
+		if err := root.MkdirAll(item.name, item.perm.Perm()); err != nil {
+			return fmt.Errorf("create runtime subdir %s: %w", item.name, err)
 		}
-		info, err := root.Lstat(name)
+		info, err := root.Lstat(item.name)
 		if err != nil {
-			return fmt.Errorf("stat runtime subdir %s: %w", name, err)
+			return fmt.Errorf("stat runtime subdir %s: %w", item.name, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("runtime subdir %s must not be a symbolic link", name)
+			return fmt.Errorf("runtime subdir %s must not be a symbolic link", item.name)
 		}
-		if dir, err := openDirFile(root, name); err == nil {
-			_ = dir.Chmod(m.runtimeDirPerm())
-			_ = dir.Close()
+		if err := m.prepareRuntimeSubdir(root, item.name, item.perm); err != nil {
+			return fmt.Errorf("prepare runtime subdir %s: %w", item.name, err)
 		}
 	}
 	m.runtimeReady.Store(true)
 	return nil
+}
+
+func (m *Manager) runtimeBaseNeedsRepair(base string) bool {
+	info, err := os.Lstat(base)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return true
+	}
+	want := m.runtimeDirPerm()
+	if info.Mode().Perm() != want.Perm() || info.Mode()&os.ModeSetgid != want&os.ModeSetgid {
+		return true
+	}
+	if m.isLocal() && os.Geteuid() == 0 {
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || int(st.Uid) != 0 || (m.localGID > 0 && int(st.Gid) != m.localGID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) prepareRuntimeBase(base string) error {
+	info, err := os.Lstat(base)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return errors.New("runtime dir must be a directory")
+	}
+	if m.isLocal() && os.Geteuid() == 0 {
+		if m.localGID > 0 {
+			if err := os.Chown(base, 0, m.localGID); err != nil {
+				return err
+			}
+		}
+	}
+	return os.Chmod(base, m.runtimeDirPerm())
+}
+
+// prepareRuntimeSubdir restores the ownership and setgid bits that local
+// commands need. The runtime root may have been created by the entrypoint,
+// recreated by a reset, or modified outside this process, so relying only on
+// parent-directory setgid inheritance would silently break jobs and sessions.
+func (m *Manager) prepareRuntimeSubdir(root *os.Root, name string, perm os.FileMode) error {
+	f, err := openDirFile(root, name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if m.isLocal() && os.Geteuid() == 0 {
+		switch name {
+		case "jobs", "sessions":
+			if m.localGID > 0 {
+				if err := f.Chown(0, m.localGID); err != nil {
+					return err
+				}
+			}
+			perm = 0o770 | os.ModeSetgid
+		case "transfers", "tmp":
+			// These directories are control-process private. Keep the owner
+			// root even if a previous reset inherited the sandbox group.
+			if err := f.Chown(0, 0); err != nil {
+				return err
+			}
+			if name == "transfers" {
+				perm = 0o700
+			} else {
+				perm = 0o750
+			}
+		}
+	}
+	return f.Chmod(perm)
 }
 
 func (m *Manager) openRuntimeRoot() (*os.Root, error) {
@@ -150,8 +242,17 @@ func (m *Manager) workspacePath() string {
 
 // normalizeRel maps a user path to a clean slash-free relative path rooted at
 // the workspace. "/workspace" is only stripped as a complete path prefix.
+// NormalizePath exposes the same workspace-relative validation used by file
+// operations so transfer URLs sign the effective path.
+func NormalizePath(rel string) (string, error) {
+	return normalizeRel(rel)
+}
+
 func normalizeRel(rel string) (string, error) {
 	rel = strings.TrimSpace(rel)
+	if len(rel) > 4096 {
+		return "", ErrPathTooLong
+	}
 	switch {
 	case rel == "/workspace":
 		rel = ""
@@ -238,6 +339,9 @@ func (m *Manager) Open(rel string) (*os.File, os.FileInfo, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := m.ensureMountBoundary(name); err != nil {
+		return nil, nil, err
+	}
 	root, err := m.openWorkspaceRoot()
 	if err != nil {
 		return nil, nil, err
@@ -260,6 +364,9 @@ func (m *Manager) OpenDirRoot(rel string) (*os.Root, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := m.ensureMountBoundary(name); err != nil {
+		return nil, err
+	}
 	root, err := m.openWorkspaceRoot()
 	if err != nil {
 		return nil, err
@@ -278,39 +385,34 @@ func (m *Manager) OpenDirRoot(rel string) (*os.Root, error) {
 	return root.OpenRoot(name)
 }
 
-func (m *Manager) writeFileAtomic(rel string, src io.Reader, maxSize int64) (int64, error) {
+func (m *Manager) writeFileAtomic(rel string, src io.Reader, maxSize int64, exclusive bool) (int64, error) {
 	name, err := normalizeRel(rel)
 	if err != nil {
 		return 0, err
 	}
-	// Every write path, including in-place edits, must honor the workspace
-	// quota. UploadAllowance already accounts for the existing file size.
-	if m.cfg.WorkspaceQuota > 0 {
-		allowance, err := m.UploadAllowance(context.Background(), rel)
-		if err != nil {
-			return 0, err
-		}
-		if allowance <= 0 {
-			return 0, errors.New("workspace quota exceeded")
-		}
-		if maxSize > allowance {
-			maxSize = allowance
-		}
+	if err := m.ensureMountBoundary(name); err != nil {
+		return 0, err
 	}
+	// Reserve quota before streaming. The reservation accounts for the old
+	// file size and makes concurrent uploads share the same remaining budget
+	// instead of all reading the same cached value.
+	reservation, maxSize, err := m.reserveWorkspaceWrite(context.Background(), rel, maxSize)
+	if err != nil {
+		return 0, err
+	}
+	defer reservation.release()
 	root, err := m.openWorkspaceRoot()
 	if err != nil {
 		return 0, err
 	}
 	defer root.Close()
-	oldSize := int64(0)
-	if m.cfg.WorkspaceQuota > 0 {
-		if st, statErr := root.Lstat(name); statErr == nil && st.Mode().IsRegular() {
-			oldSize = st.Size()
-		}
-	}
 	parent := filepath.Dir(name)
 	if parent != "." {
-		if err := root.MkdirAll(parent, m.workspaceDirPerm().Perm()); err != nil {
+		perm := m.workspaceDirPerm()
+		if err := root.MkdirAll(parent, perm.Perm()); err != nil {
+			return 0, err
+		}
+		if err := root.Chmod(parent, perm); err != nil {
 			return 0, err
 		}
 	}
@@ -337,13 +439,23 @@ func (m *Manager) writeFileAtomic(rel string, src io.Reader, maxSize int64) (int
 		_ = root.Remove(tmpName)
 		return n, fmt.Errorf("content exceeds %d bytes", maxSize)
 	}
-	if err := root.Rename(tmpName, name); err != nil {
+	if exclusive {
+		// Hard-linking the temporary file to the target atomically fails with
+		// EEXIST instead of replacing a file that appeared after the caller
+		// checked for it.
+		if err := root.Link(tmpName, name); err != nil {
+			_ = root.Remove(tmpName)
+			if errors.Is(err, os.ErrExist) {
+				return n, ErrAlreadyExists
+			}
+			return n, err
+		}
+		_ = root.Remove(tmpName)
+	} else if err := root.Rename(tmpName, name); err != nil {
 		_ = root.Remove(tmpName)
 		return n, err
 	}
-	if m.cfg.WorkspaceQuota > 0 {
-		m.adjustWorkspaceUsage(n - oldSize)
-	}
+	reservation.commit(n)
 	return n, nil
 }
 
@@ -371,6 +483,9 @@ func mkdirAllSafe(root *os.Root, dir string, perm os.FileMode) error {
 			return err
 		}
 		if err := root.Mkdir(cur, perm.Perm()); err != nil {
+			return err
+		}
+		if err := root.Chmod(cur, perm); err != nil {
 			return err
 		}
 	}

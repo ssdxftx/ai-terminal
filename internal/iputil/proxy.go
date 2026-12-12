@@ -103,8 +103,8 @@ func (t *TrustedProxies) ClientIP(r *http.Request) string {
 			}
 		}
 	}
-	if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" && net.ParseIP(real) != nil {
-		return real
-	}
+	// X-Real-IP is not part of the forwarding chain and cannot be validated.
+	// Trusting it when X-Forwarded-For is absent would let a client that talks
+	// to a proxy which does not overwrite the header spoof its address.
 	return host
 }

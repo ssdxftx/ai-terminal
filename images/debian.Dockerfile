@@ -24,7 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
-RUN useradd -m -u 1000 sandbox || true
+RUN useradd -m -u 1000 sandbox
 
 WORKDIR /workspace
 CMD ["sleep", "infinity"]

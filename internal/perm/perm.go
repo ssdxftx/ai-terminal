@@ -61,7 +61,7 @@ func Has(perms, need int64) bool {
 
 // KeysFromMask returns the permission keys enabled in a mask.
 func KeysFromMask(mask int64) []string {
-	var out []string
+	out := make([]string, 0)
 	for _, d := range Definitions {
 		if mask&d.Bit != 0 {
 			out = append(out, d.Key)

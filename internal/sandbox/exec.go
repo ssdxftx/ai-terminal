@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
@@ -70,25 +71,45 @@ func (m *Manager) Exec(ctx context.Context, command string, timeout time.Duratio
 	if err == nil {
 		m.beginActivity()
 	}
-	m.lifecycle.RUnlock()
 	if err != nil {
+		m.lifecycle.RUnlock()
 		return nil, err
 	}
 	defer m.endActivity()
-	secs := int(timeout.Seconds())
-	if secs < 1 {
-		secs = 1
+	releaseLifecycle := sync.OnceFunc(m.lifecycle.RUnlock)
+	defer releaseLifecycle()
+	secs := timeout.Seconds()
+	if secs < 0.001 {
+		secs = 0.001
 	}
 
 	start := time.Now()
 	runCtx, cancel := context.WithTimeout(ctx, timeout+10*time.Second)
 	defer cancel()
 	if m.isLocal() {
-		return m.execLocal(ctx, command, timeout, start)
+		res, err := m.execLocal(ctx, command, timeout, start, releaseLifecycle)
+		if err != nil {
+			return nil, err
+		}
+		if err := m.enforceWorkspaceQuota(); err != nil {
+			return nil, err
+		}
+		return res, nil
 	}
+	releaseLifecycle()
 
+	token, err := randomToken(8)
+	if err != nil {
+		return nil, err
+	}
+	pidPath := "/tmp/.at-exec-" + token + ".pid"
+	inner := fmt.Sprintf("echo $$ > %s; exec timeout -s KILL %.3fs sh -lc %s",
+		shellQuote(pidPath), secs, shellQuote(command))
 	execCfg := container.ExecOptions{
-		Cmd:          []string{"timeout", "-s", "KILL", fmt.Sprintf("%ds", secs), "sh", "-lc", command},
+		// setsid puts timeout and its command in their own process group. On
+		// cancel the control process kills that group instead of leaving the
+		// command running until its own timeout.
+		Cmd:          []string{"setsid", "sh", "-c", inner},
 		AttachStdout: true,
 		AttachStderr: true,
 		WorkingDir:   "/workspace",
@@ -117,9 +138,11 @@ func (m *Manager) Exec(ctx context.Context, command string, timeout time.Duratio
 	select {
 	case <-done:
 	case <-runCtx.Done():
+		m.killContainerExec(meta.ContainerID, pidPath)
 		resp.Close()
 		<-done
 	}
+	defer m.removeContainerExecPID(meta.ContainerID, pidPath)
 
 	var inspect container.ExecInspect
 	var ierr error
@@ -169,8 +192,27 @@ func (m *Manager) Exec(ctx context.Context, command string, timeout time.Duratio
 	if exitCode == 124 || (exitCode == 137 && elapsed >= timeout) {
 		res.TimedOut = true
 	}
+	m.invalidateWorkspaceUsage()
 	m.touch()
+	if err := m.enforceWorkspaceQuota(); err != nil {
+		return nil, err
+	}
 	return res, nil
+}
+
+func (m *Manager) killContainerExec(containerID, pidPath string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	script := fmt.Sprintf(`p=$(cat %s 2>/dev/null) || exit 0
+case "$p" in ''|*[!0-9]*) exit 0 ;; esac
+kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true`, shellQuote(pidPath))
+	_, _, _ = m.execRaw(ctx, containerID, []string{"sh", "-c", script})
+}
+
+func (m *Manager) removeContainerExecPID(containerID, pidPath string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, _, _ = m.execRaw(ctx, containerID, []string{"sh", "-c", "rm -f " + shellQuote(pidPath)})
 }
 
 // execRaw runs argv inside the container and returns combined output. It is used
@@ -178,6 +220,9 @@ func (m *Manager) Exec(ctx context.Context, command string, timeout time.Duratio
 func (m *Manager) execRaw(ctx context.Context, containerID string, argv []string) (string, int, error) {
 	if m.isLocal() {
 		return m.execRawLocal(ctx, argv)
+	}
+	if m.docker() == nil {
+		return "", -1, ErrDockerUnavailable
 	}
 	created, err := m.docker().ContainerExecCreate(ctx, containerID, container.ExecOptions{
 		Cmd: argv, AttachStdout: true, AttachStderr: true, WorkingDir: "/workspace",

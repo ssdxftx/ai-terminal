@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/exec"
 	"os/user"
@@ -70,23 +69,35 @@ type Manager struct {
 	cli         atomic.Pointer[client.Client]
 	dErr        error
 
-	mu                 sync.Mutex
-	dockerMu           sync.Mutex
-	dockerRetryAt      time.Time
-	jobQuotaMu         sync.Mutex
-	jobStorageMu       sync.Mutex
-	jobStorage         map[string]int64
-	jobStorageReserved int64
-	archiveMu          sync.Mutex
-	archiveReserved    int64
-	ensureMu           sync.Mutex
-	lifecycle          sync.RWMutex
-	secretMu           sync.Mutex
-	networkMode        string
-	lastUsed           time.Time
-	lastPersisted      time.Time
-	active             int
-	execSlots          chan struct{}
+	mu                     sync.Mutex
+	dockerMu               sync.Mutex
+	dockerRetryAt          time.Time
+	jobQuotaMu             sync.Mutex
+	jobStorageMu           sync.Mutex
+	jobStorage             map[string]int64
+	jobStorageOwner        map[string]int64
+	jobStorageUserReserved map[int64]int64
+	jobStorageReserved     int64
+	archiveMu              sync.Mutex
+	archiveReserved        int64
+	archiveActive          int
+	ensureMu               sync.Mutex
+	adminOpMu              sync.Mutex
+	lifecycle              sync.RWMutex
+	secretMu               sync.Mutex
+	secretValue            string
+	secretAt               time.Time
+	secretValid            bool
+	accessMu               sync.Mutex
+	accessEnabled          bool
+	accessMaxTTL           time.Duration
+	accessAt               time.Time
+	accessValid            bool
+	networkMode            string
+	lastUsed               time.Time
+	lastPersisted          time.Time
+	active                 int
+	execSlots              chan struct{}
 
 	sessMu     sync.Mutex
 	sessInitMu sync.Mutex
@@ -103,14 +114,16 @@ type Manager struct {
 	localStatsMu  sync.Mutex
 	localCPU      uint64
 	localCPUTime  time.Time
-	localDirsOnce sync.Once
+	localDirsMu   sync.Mutex
+	localDirsDone bool
 	localDirsErr  error
 
-	quotaScanMu sync.Mutex
-	quotaMu     sync.Mutex
-	quotaUsage  int64
-	quotaAt     time.Time
-	quotaValid  bool
+	quotaScanMu   sync.Mutex
+	quotaMu       sync.Mutex
+	quotaUsage    int64
+	quotaAt       time.Time
+	quotaValid    bool
+	quotaReserved int64
 
 	workspaceReady atomic.Bool
 	runtimeReady   atomic.Bool
@@ -260,6 +273,14 @@ func (m *Manager) runtimeExecDir() string {
 	return runtimeContainerDir
 }
 
+// workspaceExecDir is the workspace directory as seen by commands.
+func (m *Manager) workspaceExecDir() string {
+	if m.isLocal() {
+		return m.workspacePath()
+	}
+	return "/workspace"
+}
+
 func (m *Manager) dockerErr() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -314,6 +335,13 @@ func (m *Manager) ensureDocker(ctx context.Context) error {
 }
 
 // Close releases the Docker client.
+// LockAdminOps serializes destructive container operations (reset, network
+// changes) across HTTP and MCP callers. The returned function unlocks it.
+func (m *Manager) LockAdminOps() func() {
+	m.adminOpMu.Lock()
+	return m.adminOpMu.Unlock
+}
+
 func (m *Manager) Close() error {
 	m.dockerMu.Lock()
 	defer m.dockerMu.Unlock()
@@ -397,19 +425,29 @@ func clampExecTimeout(d time.Duration) time.Duration {
 	return d
 }
 
-func ensureHostDir(dir, label string) error {
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("create %s: %w", label, err)
+func (m *Manager) ensureWorkspaceDir() error {
+	dir := m.cfg.SandboxWorkspace
+	perm := m.workspaceDirPerm()
+	if err := os.MkdirAll(dir, perm.Perm()); err != nil {
+		return fmt.Errorf("create workspace: %w", err)
 	}
 	info, err := os.Lstat(dir)
 	if err != nil {
-		return fmt.Errorf("stat %s: %w", label, err)
+		return fmt.Errorf("stat workspace: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%s must not be a symbolic link", label)
+		return errors.New("workspace must not be a symbolic link")
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("%s is not a directory", label)
+		return errors.New("workspace is not a directory")
+	}
+	if m.isLocal() && os.Geteuid() == 0 && m.localUID > 0 {
+		if err := os.Chown(dir, m.localUID, m.localGID); err != nil {
+			return fmt.Errorf("chown workspace: %w", err)
+		}
+	}
+	if err := os.Chmod(dir, perm); err != nil {
+		return fmt.Errorf("chmod workspace: %w", err)
 	}
 	return nil
 }
@@ -424,7 +462,10 @@ func (m *Manager) wipeRuntime(ctx context.Context) error {
 		if err := removeAllContext(ctx, root, name); err != nil {
 			return err
 		}
-		if err := root.MkdirAll(name, m.runtimeDirPerm().Perm()); err != nil {
+		if err := root.MkdirAll(name, m.runtimeSubdirPerm(name).Perm()); err != nil {
+			return err
+		}
+		if err := m.prepareRuntimeSubdir(root, name, m.runtimeSubdirPerm(name)); err != nil {
 			return err
 		}
 	}
@@ -452,12 +493,10 @@ func (m *Manager) ensure(ctx context.Context, touch bool) (*db.SandboxMeta, erro
 	network := m.networkMode
 	m.mu.Unlock()
 
-	if !m.workspaceReady.Load() {
-		if err := ensureHostDir(m.cfg.SandboxWorkspace, "workspace"); err != nil {
-			return nil, err
-		}
-		m.workspaceReady.Store(true)
+	if err := m.ensureWorkspaceDir(); err != nil {
+		return nil, err
 	}
+	m.workspaceReady.Store(true)
 	if err := m.ensureRuntimeDirs(); err != nil {
 		return nil, err
 	}
@@ -549,24 +588,46 @@ func (m *Manager) markRunning(meta *db.SandboxMeta, touch bool) *db.SandboxMeta 
 	return meta
 }
 
+func (m *Manager) checkContainerWorkspaceMounts(ctx context.Context, containerID string) error {
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	out, code, err := m.execRaw(checkCtx, containerID, []string{"sh", "-c", "cat /proc/self/mountinfo"})
+	if err != nil {
+		return fmt.Errorf("inspect sandbox mounts: %w", err)
+	}
+	if code != 0 {
+		return fmt.Errorf("inspect sandbox mounts: exit %d", code)
+	}
+	if nested := nestedMountTargets([]byte(out), "/workspace"); len(nested) > 0 {
+		return fmt.Errorf("sandbox workspace contains nested mounts: %s", strings.Join(nested, ", "))
+	}
+	return nil
+}
+
 func (m *Manager) hasRequiredMounts(insp *container.InspectResponse) bool {
 	if insp == nil {
 		return false
 	}
-	wantWorkspace := filepath.Clean(m.cfg.SandboxWorkspace)
-	wantRuntime := filepath.Clean(m.runtimeRootDir())
+	wantWorkspace := canonicalMountPath(m.cfg.SandboxWorkspace)
+	wantRuntime := canonicalMountPath(m.runtimeRootDir())
+	wantTransfers := filepath.Join(wantRuntime, "transfers")
 	workspaceOK := false
 	runtimeOK := false
+	transfersOK := false
 	for _, mount := range insp.Mounts {
-		source := filepath.Clean(mount.Source)
+		source := canonicalMountPath(mount.Source)
 		switch mount.Destination {
 		case "/workspace":
-			workspaceOK = source == wantWorkspace
+			workspaceOK = source == wantWorkspace && mount.RW
 		case runtimeContainerDir:
-			runtimeOK = source == wantRuntime
+			runtimeOK = source == wantRuntime && mount.RW
+		case runtimeContainerDir + "/transfers":
+			// Older containers only had the writable runtime root. Recreate
+			// them so generated archives stay read-only inside the sandbox.
+			transfersOK = source == wantTransfers && !mount.RW
 		}
 	}
-	return workspaceOK && runtimeOK
+	return workspaceOK && runtimeOK && transfersOK
 }
 
 func (m *Manager) ensureImage(ctx context.Context) error {
@@ -577,12 +638,23 @@ func (m *Manager) ensureImage(ctx context.Context) error {
 }
 
 func (m *Manager) createLocked(ctx context.Context, network string) (string, error) {
+	return m.createLockedNamed(ctx, network, m.sandboxName(), true)
+}
+
+func (m *Manager) createLockedNamed(ctx context.Context, network, name string, replaceManaged bool) (string, error) {
 	if err := m.ensureImage(ctx); err != nil {
 		return "", err
 	}
 	mem, err := parseMemory(m.cfg.SandboxMemory)
 	if err != nil {
 		return "", err
+	}
+	if mem < 16<<20 {
+		return "", errors.New("sandbox memory must be at least 16 MiB")
+	}
+	nanoCPUs := int64(m.cfg.SandboxCPUs * 1e9)
+	if nanoCPUs < int64(0.01*1e9) {
+		return "", errors.New("sandbox CPU limit must be at least 0.01")
 	}
 	pids := m.cfg.SandboxPidsLimit
 	if network != "bridge" && network != "none" {
@@ -592,6 +664,7 @@ func (m *Manager) createLocked(ctx context.Context, network string) (string, err
 		Binds: []string{
 			fmt.Sprintf("%s:/workspace", m.cfg.SandboxWorkspace),
 			fmt.Sprintf("%s:%s", m.runtimeRootDir(), runtimeContainerDir),
+			fmt.Sprintf("%s:%s:ro", filepath.Join(m.runtimeRootDir(), "transfers"), runtimeContainerDir+"/transfers"),
 		},
 		NetworkMode: container.NetworkMode(network),
 		CapDrop: []string{
@@ -610,7 +683,7 @@ func (m *Manager) createLocked(ctx context.Context, network string) (string, err
 		Resources: container.Resources{
 			Memory:     mem,
 			MemorySwap: mem,
-			NanoCPUs:   int64(m.cfg.SandboxCPUs * 1e9),
+			NanoCPUs:   nanoCPUs,
 			PidsLimit:  &pids,
 			Ulimits: []*container.Ulimit{
 				{Name: "nofile", Soft: 4096, Hard: 8192},
@@ -629,12 +702,16 @@ func (m *Manager) createLocked(ctx context.Context, network string) (string, err
 		Env:        []string{"HOME=/root", "TERM=xterm-256color"},
 		Labels:     map[string]string{managedLabel: "true", instanceLabel: m.instanceID},
 	}
-	name := m.sandboxName()
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", errors.New("container name is empty")
+	}
 	resp, err := m.docker().ContainerCreate(ctx, cfg, hostCfg, nil, nil, name)
 	if err != nil {
-		// Name conflict: remove the managed container and retry once. An
-		// unmanaged container with the same name is never removed.
-		if strings.Contains(strings.ToLower(err.Error()), "conflict") {
+		if replaceManaged && strings.Contains(strings.ToLower(err.Error()), "conflict") {
+			// Name conflict during normal Ensure: remove only our managed
+			// container and retry once. Reset uses a temporary name so it can
+			// preserve the old container until the replacement is running.
 			if rerr := m.removeByName(ctx); rerr != nil {
 				return "", rerr
 			}
@@ -645,7 +722,12 @@ func (m *Manager) createLocked(ctx context.Context, network string) (string, err
 		}
 	}
 	if err := m.docker().ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), resp.ID, container.RemoveOptions{Force: true})
 		return "", fmt.Errorf("start container: %w", err)
+	}
+	if err := m.checkContainerWorkspaceMounts(ctx, resp.ID); err != nil {
+		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), resp.ID, container.RemoveOptions{Force: true})
+		return "", err
 	}
 	return resp.ID, nil
 }
@@ -685,11 +767,53 @@ func (m *Manager) removeByName(ctx context.Context) error {
 	return nil
 }
 
+func (m *Manager) managedContainer(c container.Summary) bool {
+	return c.Labels[managedLabel] == "true" && c.Labels[instanceLabel] == m.instanceID
+}
+
+func (m *Manager) containerByName(ctx context.Context, name string) (*container.Summary, error) {
+	list, err := m.docker().ContainerList(ctx, container.ListOptions{All: true})
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		for _, candidate := range list[i].Names {
+			if strings.TrimPrefix(candidate, "/") == name {
+				return &list[i], nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+func (m *Manager) removeManagedExcept(ctx context.Context, keepID string) {
+	args := []filters.KeyValuePair{filters.Arg("label", managedLabel+"=true")}
+	if m.instanceID != "" {
+		args = append(args, filters.Arg("label", instanceLabel+"="+m.instanceID))
+	}
+	list, err := m.docker().ContainerList(ctx, container.ListOptions{
+		All:     true,
+		Filters: filters.NewArgs(args...),
+	})
+	if err != nil {
+		return
+	}
+	for _, c := range list {
+		if c.ID == keepID || c.ID == "" {
+			continue
+		}
+		_ = m.docker().ContainerRemove(ctx, c.ID, container.RemoveOptions{Force: true})
+	}
+}
+
 // Status returns the current sandbox status.
 func (m *Manager) Status(ctx context.Context) Status {
 	if m.isLocal() {
 		return m.localStatus(ctx)
 	}
+	// Recover a client that was unavailable at startup so the panel reflects
+	// Docker coming back without waiting for the next tool call.
+	_ = m.ensureDocker(ctx)
 	st := Status{
 		Available: m.docker() != nil,
 		Runtime:   m.runtimeMode,
@@ -735,10 +859,19 @@ func (m *Manager) Reset(ctx context.Context, wipe bool) error {
 	if err := m.ensureDocker(ctx); err != nil {
 		return err
 	}
-	// Validate the image before removing the current container or wiping the
-	// workspace. Otherwise a missing image would destroy live state and only
-	// then fail to create a replacement.
+	// Validate every value needed to create the replacement before touching
+	// the current container. A bad memory value or missing image must never
+	// destroy live state.
 	if err := m.ensureImage(ctx); err != nil {
+		return err
+	}
+	if _, err := parseMemory(m.cfg.SandboxMemory); err != nil {
+		return err
+	}
+	if err := m.ensureWorkspaceDir(); err != nil {
+		return err
+	}
+	if err := m.ensureRuntimeDirs(); err != nil {
 		return err
 	}
 	m.lifecycle.Lock()
@@ -747,19 +880,76 @@ func (m *Manager) Reset(ctx context.Context, wipe bool) error {
 	network := m.networkMode
 	m.mu.Unlock()
 
-	if meta, err := m.store.GetSandbox(DefaultID); err == nil && meta.ContainerID != "" {
-		_ = m.docker().ContainerRemove(ctx, meta.ContainerID, container.RemoveOptions{Force: true})
-	}
-	if err := m.removeByName(ctx); err != nil {
+	oldMeta, _ := m.store.GetSandbox(DefaultID)
+	suffix, err := randomToken(4)
+	if err != nil {
 		return err
 	}
-	_ = m.store.DeleteSandbox(DefaultID)
+	canonical := m.sandboxName()
+	temporary := canonical + "-new-" + suffix
+	newID, err := m.createLockedNamed(ctx, network, temporary, false)
+	if err != nil {
+		return err
+	}
+	removeNew := func() {
+		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), newID, container.RemoveOptions{Force: true})
+	}
+
+	// The canonical name belongs to the old container. Refuse to replace an
+	// unmanaged container, then move the old one aside so the new container
+	// can take its name without ever leaving the service without a container.
+	oldCanonical, err := m.containerByName(ctx, canonical)
+	if err != nil {
+		removeNew()
+		return err
+	}
+	if oldCanonical != nil && !m.managedContainer(*oldCanonical) {
+		removeNew()
+		return fmt.Errorf("container name %s is used by another container %s; remove it manually", canonical, oldCanonical.ID)
+	}
+	oldTemporary := ""
+	if oldCanonical != nil && oldCanonical.ID != newID {
+		oldTemporary = canonical + "-old-" + suffix
+		if err := m.docker().ContainerRename(ctx, oldCanonical.ID, oldTemporary); err != nil {
+			removeNew()
+			return fmt.Errorf("move old container aside: %w", err)
+		}
+	}
+	if err := m.docker().ContainerRename(ctx, newID, canonical); err != nil {
+		if oldTemporary != "" && oldCanonical != nil {
+			_ = m.docker().ContainerRename(context.WithoutCancel(ctx), oldCanonical.ID, canonical)
+		}
+		removeNew()
+		return fmt.Errorf("rename replacement container: %w", err)
+	}
+
+	if oldCanonical != nil && oldCanonical.ID != newID {
+		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), oldCanonical.ID, container.RemoveOptions{Force: true})
+	}
+	if oldMeta != nil && oldMeta.ContainerID != "" && oldMeta.ContainerID != newID {
+		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), oldMeta.ContainerID, container.RemoveOptions{Force: true})
+	}
+	m.removeManagedExcept(ctx, newID)
+
+	now := time.Now().Unix()
+	m.mu.Lock()
+	m.lastUsed = time.Now()
+	m.mu.Unlock()
+	meta := &db.SandboxMeta{
+		ID: DefaultID, Image: m.cfg.SandboxImage, NetworkMode: network,
+		ContainerID: newID, Status: "running", CreatedAt: now, LastUsedAt: now,
+	}
+	if err := m.store.UpsertSandbox(meta); err != nil {
+		return err
+	}
 	if err := m.resetRuntimeState(ctx); err != nil {
 		return err
 	}
-
+	if err := m.resetTransfers(ctx); err != nil {
+		return err
+	}
 	if wipe {
-		if err := ensureHostDir(m.cfg.SandboxWorkspace, "workspace"); err != nil {
+		if err := m.ensureWorkspaceDir(); err != nil {
 			return err
 		}
 		if err := wipeWorkspace(ctx, m.cfg.SandboxWorkspace); err != nil {
@@ -770,31 +960,22 @@ func (m *Manager) Reset(ctx context.Context, wipe bool) error {
 		}
 		m.invalidateWorkspaceUsage()
 	}
-	if err := ensureHostDir(m.cfg.SandboxWorkspace, "workspace"); err != nil {
-		return err
-	}
-
-	id, err := m.createLocked(ctx, network)
-	if err != nil {
-		return err
-	}
-	now := time.Now().Unix()
-	m.mu.Lock()
-	m.lastUsed = time.Now()
-	m.mu.Unlock()
-	meta := &db.SandboxMeta{
-		ID: DefaultID, Image: m.cfg.SandboxImage, NetworkMode: network,
-		ContainerID: id, Status: "running", CreatedAt: now, LastUsedAt: now,
-	}
-	return m.store.UpsertSandbox(meta)
+	return nil
 }
 
 // resetRuntimeState clears control state that belonged to the previous
 // container. Persistent shells are gone after a reset, and abandoned running
 // jobs must not keep the idle reaper disabled.
 func (m *Manager) resetRuntimeState(ctx context.Context) error {
+	// Serialize with session creation and orphan cleanup so a reset cannot
+	// remove a directory while ExecSession is still writing its owner/script.
+	m.sessInitMu.Lock()
+	defer m.sessInitMu.Unlock()
 	now := time.Now().Unix()
 	if _, err := m.store.FailRunningJobs(DefaultID, -1, now); err != nil {
+		return err
+	}
+	if err := m.store.DeleteAllSessionOwners(); err != nil {
 		return err
 	}
 	m.sessMu.Lock()
@@ -814,12 +995,32 @@ func (m *Manager) resetRuntimeState(ctx context.Context) error {
 		if err := removeAllContext(ctx, root, name); err != nil {
 			return err
 		}
-		if err := root.MkdirAll(name, m.runtimeDirPerm().Perm()); err != nil {
+		if err := root.MkdirAll(name, m.runtimeSubdirPerm(name).Perm()); err != nil {
+			return err
+		}
+		if err := m.prepareRuntimeSubdir(root, name, m.runtimeSubdirPerm(name)); err != nil {
 			return err
 		}
 	}
 	m.resetJobStorage()
 	return nil
+}
+
+// resetTransfers invalidates archives created before a reset. A signed
+// download URL must not keep serving a snapshot of the previous sandbox.
+func (m *Manager) resetTransfers(ctx context.Context) error {
+	root, err := m.openRuntimeRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := removeAllContext(ctx, root, "transfers"); err != nil {
+		return err
+	}
+	if err := root.MkdirAll("transfers", m.runtimeSubdirPerm("transfers")); err != nil {
+		return err
+	}
+	return m.prepareRuntimeSubdir(root, "transfers", m.runtimeSubdirPerm("transfers"))
 }
 
 // ApplyNetwork changes the in-memory network mode and recreates the container.
@@ -906,25 +1107,22 @@ func (m *Manager) SetNetwork(ctx context.Context, mode string) error {
 	previous := m.networkMode
 	m.mu.Unlock()
 	if previous == mode {
+		if err := m.ApplyNetwork(ctx, mode); err != nil {
+			return err
+		}
 		stored, _ := m.store.GetSetting(networkSetting, "")
 		if strings.TrimSpace(stored) != mode {
-			if err := m.store.SetSetting(networkSetting, mode); err != nil {
-				return err
-			}
-		}
-		if err := m.ApplyNetwork(ctx, mode); err != nil {
-			if strings.TrimSpace(stored) != "" {
-				_ = m.store.SetSetting(networkSetting, stored)
-			}
-			return err
+			return m.store.SetSetting(networkSetting, mode)
 		}
 		return nil
 	}
-	if err := m.store.SetSetting(networkSetting, mode); err != nil {
+	if err := m.ApplyNetwork(ctx, mode); err != nil {
 		return err
 	}
-	if err := m.ApplyNetwork(ctx, mode); err != nil {
-		_ = m.store.SetSetting(networkSetting, previous)
+	if err := m.store.SetSetting(networkSetting, mode); err != nil {
+		rollbackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		_ = m.ApplyNetwork(rollbackCtx, previous)
+		cancel()
 		return err
 	}
 	return nil
@@ -936,6 +1134,15 @@ func wipeWorkspace(ctx context.Context, dir string) error {
 		return err
 	}
 	defer root.Close()
+	rootInfo, err := root.Lstat(".")
+	if err != nil {
+		return err
+	}
+	mounts, err := mountPointsChecked()
+	if err != nil {
+		return fmt.Errorf("read mount table: %w", err)
+	}
+	canonicalRoot := canonicalMountPath(root.Name())
 	// Delete in bounded batches. Reading every entry at once lets a workspace
 	// with millions of files exhaust the control process.
 	for {
@@ -957,45 +1164,43 @@ func wipeWorkspace(ctx context.Context, dir string) error {
 		if len(entries) == 0 {
 			return nil
 		}
+		removed := 0
+		skipped := 0
 		for _, e := range entries {
-			if err := removeAllContext(ctx, root, e.Name()); err != nil {
+			info, ierr := e.Info()
+			if ierr != nil {
+				return ierr
+			}
+			// Never follow a workspace entry into a nested mount. A wipe must
+			// only clear the workspace filesystem itself.
+			if !sameDevice(rootInfo, info) {
+				skipped++
+				continue
+			}
+			if err := removeAllContextMountsCanonical(ctx, root, e.Name(), mounts, canonicalRoot); err != nil {
+				if errors.Is(err, ErrCrossDevice) {
+					skipped++
+					continue
+				}
 				return err
 			}
+			removed++
+		}
+		if removed == 0 {
+			// The directory is non-empty but every remaining entry is a mount
+			// point or otherwise outside this filesystem. Returning success is
+			// safe and prevents an unbounded spin while holding the lifecycle
+			// lock. Tell the caller explicitly that entries were skipped.
+			if skipped > 0 {
+				return fmt.Errorf("%w: %d mount point(s) were left in place", ErrCrossDevice, skipped)
+			}
+			return nil
 		}
 	}
 }
 
-const maxSandboxMemory = 64 << 30
-
 func parseMemory(s string) (int64, error) {
-	s = strings.TrimSpace(strings.ToLower(s))
-	if s == "" {
-		return 512 << 20, nil
-	}
-	mult := int64(1 << 20)
-	switch {
-	case strings.HasSuffix(s, "g"), strings.HasSuffix(s, "gb"):
-		mult = 1 << 30
-		s = strings.TrimSuffix(strings.TrimSuffix(s, "gb"), "g")
-	case strings.HasSuffix(s, "m"), strings.HasSuffix(s, "mb"):
-		mult = 1 << 20
-		s = strings.TrimSuffix(strings.TrimSuffix(s, "mb"), "m")
-	case strings.HasSuffix(s, "k"), strings.HasSuffix(s, "kb"):
-		mult = 1 << 10
-		s = strings.TrimSuffix(strings.TrimSuffix(s, "kb"), "k")
-	}
-	n, err := strconv.ParseFloat(s, 64)
-	if err != nil || n <= 0 || math.IsInf(n, 0) || math.IsNaN(n) {
-		return 0, fmt.Errorf("invalid memory value %q", s)
-	}
-	bytes := n * float64(mult)
-	if bytes > float64(maxSandboxMemory) {
-		return 0, fmt.Errorf("memory value %q exceeds the %d GiB limit", s, maxSandboxMemory>>30)
-	}
-	if bytes > math.MaxInt64 {
-		return 0, fmt.Errorf("memory value %q is too large", s)
-	}
-	return int64(bytes), nil
+	return config.ParseMemory(s)
 }
 
 // StartIdleReaper periodically stops the sandbox after it has been idle.
@@ -1053,6 +1258,9 @@ func (m *Manager) reapIdle(ctx context.Context, timeout time.Duration) {
 	if running, err := m.store.CountRunningJobs(); err != nil || running > 0 {
 		return
 	}
+	if m.hasLiveSessions(timeout) {
+		return
+	}
 	stopCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if err := m.docker().ContainerStop(stopCtx, meta.ContainerID, container.StopOptions{}); err != nil {
@@ -1060,6 +1268,27 @@ func (m *Manager) reapIdle(ctx context.Context, timeout time.Duration) {
 	}
 	meta.Status = "stopped"
 	_ = m.store.UpsertSandbox(meta)
+}
+
+// hasLiveSessions reports whether a persistent shell is still registered.
+// Stopping the container would discard cd/export/background state even though
+// the session was designed to survive between commands.
+func (m *Manager) hasLiveSessions(idleTimeout time.Duration) bool {
+	m.sessMu.Lock()
+	defer m.sessMu.Unlock()
+	now := time.Now()
+	for _, s := range m.sessions {
+		if s.isClosed() {
+			continue
+		}
+		// A session that has not run a command within the idle window must not
+		// pin the container forever. Its runtime directory remains, so a later
+		// command can restart the shell after the container is recreated.
+		if idleTimeout <= 0 || s.idleFor(now) < idleTimeout {
+			return true
+		}
+	}
+	return false
 }
 
 // imageExists is used by the panel to show a friendly hint.

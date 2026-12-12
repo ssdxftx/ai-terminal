@@ -19,10 +19,11 @@ type Config struct {
 	DataDir    string
 	DBPath     string
 
-	SecureCookies  bool
-	SessionTTL     time.Duration
-	AllowRegister  bool
-	BootstrapToken string
+	SecureCookies          bool
+	SessionTTL             time.Duration
+	AllowRegister          bool
+	BootstrapToken         string
+	AllowInsecureBootstrap bool
 
 	LoginMaxAttempts int
 	LoginWindow      time.Duration
@@ -58,16 +59,18 @@ func env(key, def string) string {
 	return def
 }
 
-func envBool(key string, def bool) bool {
+// envBoolStrict is used for security-sensitive switches. A typo must stop the
+// process instead of silently falling back to a more permissive default.
+func envBoolStrict(key string, def bool) (bool, error) {
 	v, ok := os.LookupEnv(key)
 	if !ok || strings.TrimSpace(v) == "" {
-		return def
+		return def, nil
 	}
 	b, err := strconv.ParseBool(strings.TrimSpace(v))
 	if err != nil {
-		return def
+		return false, fmt.Errorf("%s must be a boolean (true/false/1/0): %w", key, err)
 	}
-	return b
+	return b, nil
 }
 
 func envInt(key string, def int) int {
@@ -129,8 +132,92 @@ func splitCSV(raw string) []string {
 	return out
 }
 
+const MaxSandboxMemory = 64 << 30
+
+// ParseMemory converts a Docker-style memory value (512m, 2g, 512mb) to bytes.
+func ParseMemory(value string) (int64, error) {
+	s := strings.TrimSpace(strings.ToLower(value))
+	if s == "" {
+		return 512 << 20, nil
+	}
+	mult := int64(1 << 20)
+	switch {
+	case strings.HasSuffix(s, "g"), strings.HasSuffix(s, "gb"):
+		mult = 1 << 30
+		s = strings.TrimSuffix(strings.TrimSuffix(s, "gb"), "g")
+	case strings.HasSuffix(s, "m"), strings.HasSuffix(s, "mb"):
+		mult = 1 << 20
+		s = strings.TrimSuffix(strings.TrimSuffix(s, "mb"), "m")
+	case strings.HasSuffix(s, "k"), strings.HasSuffix(s, "kb"):
+		mult = 1 << 10
+		s = strings.TrimSuffix(strings.TrimSuffix(s, "kb"), "k")
+	}
+	n, err := strconv.ParseFloat(s, 64)
+	if err != nil || n <= 0 || math.IsInf(n, 0) || math.IsNaN(n) {
+		return 0, fmt.Errorf("invalid memory value %q", value)
+	}
+	bytes := n * float64(mult)
+	if bytes > float64(MaxSandboxMemory) {
+		return 0, fmt.Errorf("memory value %q exceeds the %d GiB limit", value, MaxSandboxMemory>>30)
+	}
+	if bytes > math.MaxInt64 {
+		return 0, fmt.Errorf("memory value %q is too large", value)
+	}
+	rounded := int64(bytes)
+	if rounded <= 0 {
+		return 0, fmt.Errorf("memory value %q rounds to zero", value)
+	}
+	return rounded, nil
+}
+
+// validateEnvSyntax rejects malformed numeric values instead of silently
+// falling back to a default. Security-sensitive limits must not change because
+// of a typo.
+func validateEnvSyntax() error {
+	for _, item := range []struct {
+		key  string
+		kind string
+	}{
+		{"AT_SESSION_TTL", "duration"},
+		{"AT_LOGIN_MAX_ATTEMPTS", "int"},
+		{"AT_LOGIN_WINDOW", "duration"},
+		{"AT_LOGIN_BLOCK", "duration"},
+		{"AT_SANDBOX_CPUS", "float"},
+		{"AT_SANDBOX_PIDS", "int64"},
+		{"AT_SANDBOX_IDLE", "duration"},
+		{"AT_EXEC_TIMEOUT", "duration"},
+		{"AT_OUTPUT_LIMIT", "int"},
+		{"AT_MAX_OUTPUT_BYTES", "int64"},
+		{"AT_WORKSPACE_QUOTA", "int64"},
+	} {
+		raw, ok := os.LookupEnv(item.key)
+		if !ok || strings.TrimSpace(raw) == "" {
+			continue
+		}
+		value := strings.TrimSpace(raw)
+		var err error
+		switch item.kind {
+		case "int":
+			_, err = strconv.Atoi(value)
+		case "int64":
+			_, err = strconv.ParseInt(value, 10, 64)
+		case "float":
+			_, err = strconv.ParseFloat(value, 64)
+		case "duration":
+			_, err = time.ParseDuration(value)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", item.key, err)
+		}
+	}
+	return nil
+}
+
 // Load reads configuration from the environment.
 func Load() (*Config, error) {
+	if err := validateEnvSyntax(); err != nil {
+		return nil, err
+	}
 	dataDir := env("AT_DATA_DIR", "./data")
 	abs, err := filepath.Abs(dataDir)
 	if err != nil {
@@ -151,6 +238,11 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve runtime dir: %w", err)
 	}
+	// Canonicalize mount sources so Docker Inspect comparisons and bind
+	// specifications use the same path even when the data directory is reached
+	// through a symlink.
+	workspace = canonicalHostPath(workspace)
+	runtimeDir = canonicalHostPath(runtimeDir)
 	for _, p := range []struct {
 		label string
 		path  string
@@ -173,6 +265,9 @@ func Load() (*Config, error) {
 	if pathContains(canonicalHostPath(workspace), canonicalHostPath(runtimeDir)) ||
 		pathContains(canonicalHostPath(runtimeDir), canonicalHostPath(workspace)) {
 		return nil, fmt.Errorf("sandbox workspace and runtime dir must not contain each other")
+	}
+	if pathContains(canonicalHostPath(workspace), canonicalHostPath(dataDir)) || pathContains(canonicalHostPath(runtimeDir), canonicalHostPath(dataDir)) {
+		return nil, fmt.Errorf("data dir must not be inside the sandbox workspace or runtime dir")
 	}
 
 	dbPath := env("AT_DB_PATH", filepath.Join(dataDir, "ai-terminal.db"))
@@ -204,9 +299,26 @@ func Load() (*Config, error) {
 	}
 
 	publicURL := strings.TrimRight(env("AT_PUBLIC_URL", ""), "/")
-	secureCookies := envBool("AT_SECURE_COOKIES", true)
+	secureCookies, err := envBoolStrict("AT_SECURE_COOKIES", true)
+	if err != nil {
+		return nil, err
+	}
 	if _, set := os.LookupEnv("AT_SECURE_COOKIES"); !set && strings.HasPrefix(strings.ToLower(publicURL), "https://") {
 		secureCookies = true
+	}
+	allowRegister, err := envBoolStrict("AT_ALLOW_REGISTER", true)
+	if err != nil {
+		return nil, err
+	}
+	allowInsecureBootstrap, err := envBoolStrict("AT_ALLOW_INSECURE_BOOTSTRAP", false)
+	if err != nil {
+		return nil, err
+	}
+	memory := env("AT_SANDBOX_MEMORY", "512m")
+	if memBytes, err := ParseMemory(memory); err != nil {
+		return nil, fmt.Errorf("AT_SANDBOX_MEMORY: %w", err)
+	} else if memBytes < 16<<20 {
+		return nil, fmt.Errorf("AT_SANDBOX_MEMORY must be at least 16 MiB")
 	}
 
 	trustedProxies, err := iputil.NewTrustedProxies(splitCSV(env("AT_TRUSTED_PROXIES", "127.0.0.0/8,::1/128")))
@@ -219,10 +331,11 @@ func Load() (*Config, error) {
 		DataDir:    dataDir,
 		DBPath:     dbPath,
 
-		SecureCookies:  secureCookies,
-		SessionTTL:     envDuration("AT_SESSION_TTL", 7*24*time.Hour),
-		AllowRegister:  envBool("AT_ALLOW_REGISTER", true),
-		BootstrapToken: strings.TrimSpace(env("AT_BOOTSTRAP_TOKEN", "")),
+		SecureCookies:          secureCookies,
+		SessionTTL:             envDuration("AT_SESSION_TTL", 7*24*time.Hour),
+		AllowRegister:          allowRegister,
+		BootstrapToken:         strings.TrimSpace(env("AT_BOOTSTRAP_TOKEN", "")),
+		AllowInsecureBootstrap: allowInsecureBootstrap,
 
 		LoginMaxAttempts: envInt("AT_LOGIN_MAX_ATTEMPTS", 5),
 		LoginWindow:      envDuration("AT_LOGIN_WINDOW", 15*time.Minute),
@@ -231,7 +344,7 @@ func Load() (*Config, error) {
 		SandboxRuntime:     runtimeMode,
 		SandboxImage:       env("AT_SANDBOX_IMAGE", "ai-terminal-sandbox:alpine"),
 		SandboxNetwork:     network,
-		SandboxMemory:      env("AT_SANDBOX_MEMORY", "512m"),
+		SandboxMemory:      memory,
 		SandboxCPUs:        envFloat("AT_SANDBOX_CPUS", 1.0),
 		SandboxPidsLimit:   envInt64("AT_SANDBOX_PIDS", 256),
 		SandboxIdleTimeout: envDuration("AT_SANDBOX_IDLE", 30*time.Minute),
@@ -272,8 +385,8 @@ func Load() (*Config, error) {
 	if math.IsNaN(cfg.SandboxCPUs) || math.IsInf(cfg.SandboxCPUs, 0) {
 		return nil, fmt.Errorf("AT_SANDBOX_CPUS must be a finite number")
 	}
-	if cfg.SandboxCPUs <= 0 {
-		cfg.SandboxCPUs = 1.0
+	if cfg.SandboxCPUs < 0.01 {
+		return nil, fmt.Errorf("AT_SANDBOX_CPUS must be at least 0.01")
 	}
 	if cfg.SandboxCPUs > 64 {
 		return nil, fmt.Errorf("AT_SANDBOX_CPUS must not exceed 64")
@@ -301,6 +414,9 @@ func Load() (*Config, error) {
 	}
 	if cfg.LoginBlock <= 0 {
 		cfg.LoginBlock = 15 * time.Minute
+	}
+	if cfg.SandboxIdleTimeout < 0 {
+		return nil, fmt.Errorf("AT_SANDBOX_IDLE must not be negative")
 	}
 	return cfg, nil
 }
@@ -346,7 +462,7 @@ func (c *Config) dirMode(label string) os.FileMode {
 	if c.SandboxRuntime == "local" {
 		switch label {
 		case "data dir", "database dir":
-			return 0o711
+			return 0o710
 		case "sandbox workspace", "runtime dir":
 			return 0o770 | os.ModeSetgid
 		}
@@ -449,12 +565,19 @@ func restrictDir(dir, dataDir string, mode os.FileMode) error {
 	// Only tighten directories owned by this application. Shared directories
 	// outside the data root are left untouched; they must already be private.
 	if pathContains(canonicalHostPath(dataDir), canonicalHostPath(clean)) {
-		return os.Chmod(clean, mode)
+		desired := mode.Perm() | (mode & os.ModeSetgid)
+		if info.Mode().Perm()&0o007 == 0 {
+			// Do not add world access to a directory that an operator already
+			// created without it. Only group bits may be added for local mode.
+			desired &^= 0o007
+		}
+		return os.Chmod(clean, desired)
 	}
 	// Local mode intentionally gives the sandbox group access to its workspace
-	// and runtime directories even when they live outside the data root. A
-	// custom database directory is kept private regardless of location.
-	if mode&0o070 != 0 || mode == 0o700 {
+	// and runtime directories even when they live outside the data root. Only
+	// apply this to group-accessible modes; a custom 0700 database directory is
+	// left untouched rather than chmod-ing a directory outside the data root.
+	if mode&0o070 != 0 {
 		return os.Chmod(clean, mode)
 	}
 	if info.Mode().Perm()&0o027 != 0 {

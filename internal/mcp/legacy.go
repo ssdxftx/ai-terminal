@@ -2,19 +2,34 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
 // maxRPCBody mirrors the Streamable HTTP transport's default request bound.
-const maxRPCBody = 4 << 20
+// It is slightly larger than the largest single tool payload so JSON framing
+// does not reject a legal 8 MiB fs_write.
+const maxRPCBody = maxMCPBodyBytes
+
+const (
+	maxBatchResponseBytes = 16 << 20
+	maxBatchDuration      = 2 * time.Minute
+)
 
 // legacyProbeBytes bounds how much of a request is buffered just to decide
 // which transport should handle it. The remainder stays streamed.
 const legacyProbeBytes = 64 << 10
+
+type replayReadCloser struct {
+	io.Reader
+	io.Closer
+}
 
 // compatHandler routes legacy clients that skip the session handshake to the
 // stateless JSON-RPC handler and everyone else to the Streamable HTTP
@@ -29,11 +44,21 @@ func (s *Server) compatHandler() http.Handler {
 		limited := http.MaxBytesReader(w, r.Body, maxRPCBody)
 		probe, err := io.ReadAll(io.LimitReader(limited, legacyProbeBytes))
 		if err != nil {
-			writeRPCStatus(w, http.StatusRequestEntityTooLarge, nil, mcp.INVALID_REQUEST, "request body too large")
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeRPCStatus(w, http.StatusRequestEntityTooLarge, nil, mcp.INVALID_REQUEST, "request body too large")
+			} else {
+				writeRPCStatus(w, http.StatusBadRequest, nil, mcp.INVALID_REQUEST, "read request body")
+			}
 			return
 		}
-		_ = r.Body.Close()
-		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(probe), limited))
+		// Keep the original body open. Closing it here makes every read past
+		// the probe fail, which turns large legacy requests into a spurious
+		// 413. Replay the probe and let the transport/server close the wrapper.
+		r.Body = &replayReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(probe), limited),
+			Closer: limited,
+		}
 		legacy := legacyStatelessRequest(r, probe)
 		if !legacy && len(probe) == legacyProbeBytes {
 			// The probe was truncated. Use the method token near the start of
@@ -113,15 +138,37 @@ func (s *Server) statelessHandler() http.Handler {
 				writeRPCStatus(w, http.StatusBadRequest, nil, mcp.PARSE_ERROR, "parse error")
 				return
 			}
+			if len(messages) > maxBatchMessages {
+				writeRPCStatus(w, http.StatusRequestEntityTooLarge, nil, mcp.INVALID_REQUEST, "too many batch messages")
+				return
+			}
+			batchCtx, cancel := context.WithTimeout(ctx, maxBatchDuration)
+			defer cancel()
 			out := make([]json.RawMessage, 0, len(messages))
+			responseBytes := 0
 			for _, msg := range messages {
-				resp := s.core.HandleMessage(ctx, msg)
+				if err := batchCtx.Err(); err != nil {
+					writeRPCStatus(w, http.StatusGatewayTimeout, nil, mcp.INTERNAL_ERROR, "batch timed out")
+					return
+				}
+				resp := s.core.HandleMessage(batchCtx, msg)
 				if resp == nil {
 					continue
 				}
-				if encoded, err := json.Marshal(resp); err == nil {
-					out = append(out, encoded)
+				encoded, err := json.Marshal(resp)
+				if err != nil {
+					encoded = rpcErrorResponse(nil, mcp.INTERNAL_ERROR, "encode response")
 				}
+				if responseBytes+len(encoded)+1 > maxBatchResponseBytes {
+					writeRPCStatus(w, http.StatusRequestEntityTooLarge, nil, mcp.INVALID_REQUEST, "batch response too large")
+					return
+				}
+				responseBytes += len(encoded) + 1
+				out = append(out, encoded)
+			}
+			if err := batchCtx.Err(); err != nil {
+				writeRPCStatus(w, http.StatusGatewayTimeout, nil, mcp.INTERNAL_ERROR, "batch timed out")
+				return
 			}
 			if len(out) == 0 {
 				w.WriteHeader(http.StatusAccepted)
@@ -170,6 +217,15 @@ func normalizeLegacySession(next http.Handler) http.Handler {
 	})
 }
 
+func rpcErrorResponse(id any, code int, message string) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error":   map[string]any{"code": code, "message": message},
+	})
+	return b
+}
+
 func writeRPCStatus(w http.ResponseWriter, status int, id any, code int, message string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -189,39 +245,52 @@ func legacyStatelessPrefix(body []byte) bool {
 	if trimmed[0] == '[' {
 		return true
 	}
-	idx := bytes.Index(trimmed, []byte(`"method"`))
-	if idx < 0 {
-		return false
-	}
-	rest := trimmed[idx+len(`"method"`):]
-	colon := bytes.IndexByte(rest, ':')
-	if colon < 0 {
-		return false
-	}
-	rest = bytes.TrimSpace(rest[colon+1:])
-	if len(rest) == 0 || rest[0] != '"' {
-		return false
-	}
-	rest = rest[1:]
-	end := bytes.IndexByte(rest, '"')
-	if end < 0 {
-		return false
-	}
-	method := string(rest[:end])
-	if method == "" || method == string(mcp.MethodInitialize) {
-		return false
-	}
-	if idx := bytes.Index(trimmed, []byte(mcp.MetaKeyProtocolVersion)); idx >= 0 {
-		rest := trimmed[idx+len(mcp.MetaKeyProtocolVersion):]
-		if colon := bytes.IndexByte(rest, ':'); colon >= 0 {
-			rest = bytes.TrimSpace(rest[colon+1:])
-			if len(rest) > 0 && rest[0] == '"' {
-				rest = rest[1:]
-				if end := bytes.IndexByte(rest, '"'); end >= 0 && mcp.IsModernProtocol(string(rest[:end])) {
-					return false
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var stack []byte
+	method := ""
+	pendingKey := ""
+	readKey := false
+	modern := false
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				stack = append(stack, '{')
+				readKey = true
+			case '[':
+				stack = append(stack, '[')
+				readKey = false
+			case '}', ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
 				}
+				pendingKey = ""
+				readKey = len(stack) > 0 && stack[len(stack)-1] == '{'
 			}
+		case string:
+			if readKey && len(stack) > 0 && stack[len(stack)-1] == '{' {
+				pendingKey = t
+				readKey = false
+				continue
+			}
+			if pendingKey == "method" && len(stack) == 1 {
+				method = t
+			}
+			if pendingKey == mcp.MetaKeyProtocolVersion && mcp.IsModernProtocol(t) {
+				modern = true
+			}
+			pendingKey = ""
+			readKey = len(stack) > 0 && stack[len(stack)-1] == '{'
+		default:
+			pendingKey = ""
+			readKey = len(stack) > 0 && stack[len(stack)-1] == '{'
 		}
 	}
-	return true
+	return method != "" && method != string(mcp.MethodInitialize) && !modern
 }

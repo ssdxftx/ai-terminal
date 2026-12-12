@@ -34,7 +34,13 @@ function getCookie(name) {
   const prefix = name + "=";
   for (const part of document.cookie.split(";")) {
     const v = part.trim();
-    if (v.startsWith(prefix)) return decodeURIComponent(v.slice(prefix.length));
+    if (v.startsWith(prefix)) {
+      try {
+        return decodeURIComponent(v.slice(prefix.length));
+      } catch {
+        return "";
+      }
+    }
   }
   return "";
 }
@@ -109,6 +115,15 @@ async function api(path, opts) {
       }
     }
     if (!res.ok) {
+      if (res.status === 401 && path !== "/api/login" && path !== "/api/register") {
+        state.user = null;
+        state.isAdmin = false;
+        if (state.jobsTimer) {
+          clearInterval(state.jobsTimer);
+          state.jobsTimer = null;
+        }
+        showAuth();
+      }
       const msg = (data && (data.error || data.message)) || `请求失败 (${res.status})`;
       const err = new Error(msg);
       err.status = res.status;
@@ -410,7 +425,7 @@ async function renderDashboard() {
             <td class="mono">${esc(j.id.slice(0, 10))}</td>
             <td class="mono">${esc(truncate(j.command, 48))}</td>
             <td>${jobPill(j.status)}</td>
-            <td>${j.exit_code == null ? "-" : j.exit_code}</td>
+            <td>${j.exit_code == null ? "-" : esc(j.exit_code)}</td>
             <td>${fmtTime(j.created_at)}</td>
           </tr>`
         )
@@ -445,7 +460,7 @@ async function renderDashboard() {
         </div>
       </div>
       <div class="hero-stats">
-        <div class="hero-stat"><span>MCP 密钥</span><strong>${d.key_count}</strong></div>
+        <div class="hero-stat"><span>MCP 密钥</span><strong>${esc(d.key_count)}</strong></div>
         <div class="hero-stat"><span>${sb.runtime === "local" ? "运行时" : "镜像"}</span><strong class="${d.image_exists ? "ok-text" : "bad-text"}">${
     sb.runtime === "local" ? "local" : d.image_exists ? "已就绪" : "缺失"
   }</strong></div>
@@ -605,8 +620,8 @@ async function renderKeys() {
             </div>
             <div class="chips">
               ${
-                k.permission_keys.length
-                  ? k.permission_keys.map((x) => `<span class="chip">${esc(permLabel(x))}</span>`).join("")
+                (k.permission_keys || []).length
+                  ? (k.permission_keys || []).map((x) => `<span class="chip">${esc(permLabel(x))}</span>`).join("")
                   : '<span class="chip">无权限</span>'
               }
             </div>
@@ -621,7 +636,7 @@ async function renderKeys() {
               </div>
             </div>
             <div class="edit-slot hidden" data-slot="${k.id}">
-              <div class="check-grid">${permChecks(k.permission_keys)}</div>
+              <div class="check-grid">${permChecks(k.permission_keys || [])}</div>
               <div class="row end" style="margin-top:10px">
                 <button class="btn btn-sm" data-action="cancel" data-id="${k.id}">取消</button>
                 <button class="btn btn-sm btn-primary" data-action="save" data-id="${k.id}">保存</button>
@@ -818,7 +833,7 @@ async function renderJobs() {
               <td class="mono">${esc(j.id)}</td>
               <td class="mono">${esc(truncate(j.command, 60))}</td>
               <td>${jobPill(j.status)}</td>
-              <td>${j.exit_code == null ? "-" : j.exit_code}</td>
+              <td>${j.exit_code == null ? "-" : esc(j.exit_code)}</td>
               <td>${fmtTime(j.created_at)}</td>
               <td>${open ? "收起" : "输出"}</td>
             </tr>
@@ -943,9 +958,13 @@ async function renderUsers() {
   const d = await api("/api/users");
   const users = d.users || [];
   const rows = users
-    .map(
-      (u) => `<tr>
-        <td>${u.id}</td>
+    .map((u) => {
+      const self = state.user && u.id === state.user.id;
+      const reset = self
+        ? '<span class="muted">请在账号页修改</span>'
+        : `<button class="btn btn-sm" data-reset="${u.id}" data-name="${esc(u.username)}">重置密码</button>`;
+      return `<tr>
+        <td>${esc(u.id)}</td>
         <td>${esc(u.username)}</td>
         <td>
           <select class="input role-select" data-id="${u.id}" style="max-width:130px">
@@ -955,9 +974,9 @@ async function renderUsers() {
         </td>
         <td>${fmtTime(u.created_at)}</td>
         <td>${fmtTime(u.last_login_at)}</td>
-        <td><button class="btn btn-sm" data-reset="${u.id}" data-name="${esc(u.username)}">重置密码</button></td>
-      </tr>`
-    )
+        <td>${reset}</td>
+      </tr>`;
+    })
     .join("");
 
   $("#content").innerHTML = `
@@ -1045,8 +1064,8 @@ function drawAudit(lastPageCount) {
         .map(
           (l) => `<tr>
             <td class="mono">${fmtTime(l.created_at)}</td>
-            <td>${l.user_id == null ? "-" : l.user_id}</td>
-            <td>${l.key_id == null ? "-" : l.key_id}</td>
+            <td>${l.user_id == null ? "-" : esc(l.user_id)}</td>
+            <td>${l.key_id == null ? "-" : esc(l.key_id)}</td>
             <td class="mono">${esc(l.action)}</td>
             <td class="mono">${esc(truncate(l.detail, 80))}</td>
             <td class="mono">${esc(l.ip || "-")}</td>

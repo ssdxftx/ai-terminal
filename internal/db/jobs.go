@@ -3,7 +3,8 @@ package db
 import (
 	"database/sql"
 	"errors"
-	"strings"
+
+	"modernc.org/sqlite"
 )
 
 // Job records a background command.
@@ -33,13 +34,15 @@ func (s *Store) CreateJob(id, sandbox, command string, createdAt int64, owner Jo
 }
 
 // CreateJobLimited inserts a running job only when the per-user running
-// limit and the global row limit still have room. The check and insert happen
-// in one SQLite statement so concurrent processes cannot overshoot.
+// limit and the global running limit still have room. The check and insert
+// happen in one SQLite statement so concurrent processes cannot overshoot.
+// Terminal history is intentionally excluded from the global count so old
+// rows cannot permanently exhaust the quota for every user.
 func (s *Store) CreateJobLimited(id, sandbox, command string, createdAt int64, owner JobOwner, maxUser, maxTotal int) (bool, error) {
 	res, err := s.db.Exec(`INSERT INTO jobs(id, sandbox, command, status, created_at, user_id, key_id)
 		SELECT ?,?,?,?,?,?,?
 		WHERE (SELECT COUNT(*) FROM jobs WHERE status = 'running' AND user_id = ?) < ?
-		  AND (SELECT COUNT(*) FROM jobs) < ?`,
+		  AND (SELECT COUNT(*) FROM jobs WHERE status = 'running') < ?`,
 		id, sandbox, command, "running", createdAt, owner.UserID, owner.KeyID, owner.UserID, maxUser, maxTotal)
 	if err != nil {
 		return false, err
@@ -55,7 +58,9 @@ func (s *Store) FinishJob(id string, exitCode int64, finishedAt int64) error {
 
 // SetJobFinished updates a job's terminal status and exit code.
 func (s *Store) SetJobFinished(id, status string, exitCode int64, finishedAt int64) error {
-	_, err := s.db.Exec(`UPDATE jobs SET status=?, exit_code=?, finished_at=? WHERE id=?`,
+	// Never overwrite a terminal state. A delayed exit marker or a reconciler
+	// must not turn a killed/failed job back into finished.
+	_, err := s.db.Exec(`UPDATE jobs SET status=?, exit_code=?, finished_at=? WHERE id=? AND status='running'`,
 		status, exitCode, finishedAt, id)
 	return err
 }
@@ -169,7 +174,12 @@ func (s *Store) CountRunningJobsForUser(userID int64) (int, error) {
 
 // IsUniqueViolation reports whether err is a SQLite uniqueness failure.
 func IsUniqueViolation(err error) bool {
-	return err != nil && strings.Contains(strings.ToLower(err.Error()), "unique constraint")
+	var se *sqlite.Error
+	if !errors.As(err, &se) {
+		return false
+	}
+	// SQLITE_CONSTRAINT_PRIMARYKEY and SQLITE_CONSTRAINT_UNIQUE.
+	return se.Code() == 1555 || se.Code() == 2067
 }
 
 // ListRunningJobs returns running jobs for reconciliation.
@@ -244,4 +254,23 @@ func (s *Store) FailRunningJobs(sandbox string, exitCode int64, finishedAt int64
 		return nil, err
 	}
 	return ids, nil
+}
+
+// ListJobIDsForUser returns all job ids owned by a user. Per-user storage
+// accounting must see every retained job file, not just the newest page.
+func (s *Store) ListJobIDsForUser(userID int64) ([]string, error) {
+	rows, err := s.db.Query(`SELECT id FROM jobs WHERE user_id = ? ORDER BY created_at DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }

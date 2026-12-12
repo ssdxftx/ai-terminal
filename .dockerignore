@@ -7,3 +7,12 @@ deploy/data
 *.db
 *.log
 tmp
+
+# Local secrets and environment files
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx

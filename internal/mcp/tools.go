@@ -2,7 +2,9 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strconv"
 	"strings"
@@ -10,6 +12,8 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/ssdxftx/ai-terminal/internal/db"
+	"github.com/ssdxftx/ai-terminal/internal/perm"
 	"github.com/ssdxftx/ai-terminal/internal/sandbox"
 )
 
@@ -131,6 +135,38 @@ func (s *Server) registerTools() {
 	), s.wrap("container_reset", s.handleContainerReset))
 }
 
+// toolError maps internal failures to a small set of safe public messages and
+// logs the detailed error server-side. Tool callers should never receive host
+// paths, Docker/socket details or raw database errors.
+func (s *Server) toolError(action string, err error) *mcp.CallToolResult {
+	if err == nil {
+		return mcp.NewToolResultError(action)
+	}
+	switch {
+	case errors.Is(err, sandbox.ErrNotExist), errors.Is(err, db.ErrNotFound):
+		if strings.Contains(action, "job") {
+			return mcp.NewToolResultError(action)
+		}
+		return mcp.NewToolResultError("not found")
+	case errors.Is(err, sandbox.ErrPathTooLong):
+		return mcp.NewToolResultError("path is too long")
+	case errors.Is(err, sandbox.ErrPathEscape):
+		return mcp.NewToolResultError("path escapes the workspace")
+	case errors.Is(err, sandbox.ErrIsDir):
+		return mcp.NewToolResultError("path is a directory")
+	case errors.Is(err, sandbox.ErrNotRegular):
+		return mcp.NewToolResultError("path is not a regular file")
+	case errors.Is(err, sandbox.ErrFileTooBig):
+		return mcp.NewToolResultError("file is too large")
+	case errors.Is(err, sandbox.ErrAccessDisabled):
+		return mcp.NewToolResultError("temporary access is disabled")
+	case errors.Is(err, sandbox.ErrSignatureInvalid):
+		return mcp.NewToolResultError("invalid or expired signature")
+	}
+	slog.Warn("mcp tool failed", "action", action, "err", err)
+	return mcp.NewToolResultError(action)
+}
+
 func (s *Server) handleExec(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	command, err := req.RequireString("command")
 	if err != nil {
@@ -144,7 +180,7 @@ func (s *Server) handleExec(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 		res, err = s.mgr.Exec(ctx, command, timeout)
 	}
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("exec failed", err), nil
+		return s.toolError("exec failed", err), nil
 	}
 	return mcp.NewToolResultText(formatExec(res)), nil
 }
@@ -161,7 +197,7 @@ func (s *Server) handleRunCode(ctx context.Context, req mcp.CallToolRequest) (*m
 	timeout := toolTimeout(req)
 	res, err := s.mgr.RunCode(ctx, language, code, timeout)
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("run_code failed", err), nil
+		return s.toolError("run_code failed", err), nil
 	}
 	return mcp.NewToolResultText(formatExec(res)), nil
 }
@@ -172,7 +208,7 @@ func (s *Server) handleSessionClose(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError("session_id is required"), nil
 	}
 	if err := s.mgr.CloseSession(ctx, sessionID, s.sessionAccess(ctx)); err != nil {
-		return mcp.NewToolResultErrorFromErr("close session failed", err), nil
+		return s.toolError("close session failed", err), nil
 	}
 	return mcp.NewToolResultText("session closed: " + sessionID), nil
 }
@@ -206,7 +242,7 @@ func (s *Server) handleExecBackground(ctx context.Context, req mcp.CallToolReque
 	}
 	id, err := s.mgr.StartBackground(ctx, command, s.jobAccess(ctx))
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("failed to start job", err), nil
+		return s.toolError("failed to start job", err), nil
 	}
 	return mcp.NewToolResultText(fmt.Sprintf("job_id: %s\nUse job_status to poll it.", id)), nil
 }
@@ -218,7 +254,7 @@ func (s *Server) handleJobStatus(ctx context.Context, req mcp.CallToolRequest) (
 	}
 	v, err := s.mgr.JobStatusFor(ctx, id, s.jobAccess(ctx))
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("job not found", err), nil
+		return s.toolError("job not found", err), nil
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "job_id: %s\nstatus: %s\n", v.ID, v.Status)
@@ -239,7 +275,7 @@ func (s *Server) handleJobKill(ctx context.Context, req mcp.CallToolRequest) (*m
 		return mcp.NewToolResultError("job_id is required"), nil
 	}
 	if err := s.mgr.JobKillFor(ctx, id, s.jobAccess(ctx)); err != nil {
-		return mcp.NewToolResultErrorFromErr("failed to kill job", err), nil
+		return s.toolError("failed to kill job", err), nil
 	}
 	return mcp.NewToolResultText("job terminated: " + id), nil
 }
@@ -248,7 +284,7 @@ func (s *Server) handleFSList(ctx context.Context, req mcp.CallToolRequest) (*mc
 	path := req.GetString("path", "/")
 	entries, truncated, err := s.mgr.ListDir(path)
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("list failed", err), nil
+		return s.toolError("list failed", err), nil
 	}
 	if len(entries) == 0 {
 		return mcp.NewToolResultText("(empty directory)"), nil
@@ -275,7 +311,7 @@ func (s *Server) handleFSRead(ctx context.Context, req mcp.CallToolRequest) (*mc
 	maxBytes := int64(req.GetFloat("max_bytes", 256*1024))
 	content, truncated, size, err := s.mgr.ReadFile(path, maxBytes)
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("read failed", err), nil
+		return s.toolError("read failed", err), nil
 	}
 	header := fmt.Sprintf("size: %d bytes\n", size)
 	if truncated {
@@ -295,7 +331,7 @@ func (s *Server) handleFSSearch(ctx context.Context, req mcp.CallToolRequest) (*
 	max := int(req.GetFloat("max_results", 100))
 	hits, truncated, err := s.mgr.Search(ctx, path, pattern, glob, caseSensitive, max)
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("search failed", err), nil
+		return s.toolError("search failed", err), nil
 	}
 	if len(hits) == 0 {
 		return mcp.NewToolResultText("(no matches)"), nil
@@ -320,7 +356,7 @@ func (s *Server) handleFSWrite(ctx context.Context, req mcp.CallToolRequest) (*m
 		return mcp.NewToolResultError("content is required"), nil
 	}
 	if err := s.mgr.WriteFile(path, content); err != nil {
-		return mcp.NewToolResultErrorFromErr("write failed", err), nil
+		return s.toolError("write failed", err), nil
 	}
 	return mcp.NewToolResultText(fmt.Sprintf("wrote %d bytes to %s", len(content), path)), nil
 }
@@ -340,7 +376,7 @@ func (s *Server) handleFSEdit(ctx context.Context, req mcp.CallToolRequest) (*mc
 	}
 	count, err := s.mgr.EditFile(path, oldStr, newStr, req.GetBool("replace_all", false))
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("edit failed", err), nil
+		return s.toolError("edit failed", err), nil
 	}
 	return mcp.NewToolResultText(fmt.Sprintf("replaced %d occurrence(s) in %s", count, path)), nil
 }
@@ -354,8 +390,17 @@ func (s *Server) handleFSMove(ctx context.Context, req mcp.CallToolRequest) (*mc
 	if err != nil {
 		return mcp.NewToolResultError("destination is required"), nil
 	}
+	if info, statErr := s.mgr.Stat(dst); statErr == nil {
+		key := KeyFromContext(ctx)
+		if key == nil || !perm.Has(key.Permissions, perm.FSWrite) {
+			return mcp.NewToolResultError("overwriting an existing path requires fs_write permission"), nil
+		}
+		_ = info
+	} else if !errors.Is(statErr, sandbox.ErrNotExist) {
+		return s.toolError("move failed", statErr), nil
+	}
 	if err := s.mgr.MoveFile(src, dst); err != nil {
-		return mcp.NewToolResultErrorFromErr("move failed", err), nil
+		return s.toolError("move failed", err), nil
 	}
 	return mcp.NewToolResultText(fmt.Sprintf("moved %s -> %s", src, dst)), nil
 }
@@ -366,7 +411,7 @@ func (s *Server) handleFSDelete(ctx context.Context, req mcp.CallToolRequest) (*
 		return mcp.NewToolResultError("path is required"), nil
 	}
 	if err := s.mgr.DeleteContext(ctx, path); err != nil {
-		return mcp.NewToolResultErrorFromErr("delete failed", err), nil
+		return s.toolError("delete failed", err), nil
 	}
 	return mcp.NewToolResultText("deleted " + path), nil
 }
@@ -376,16 +421,41 @@ func (s *Server) handleUploadURL(ctx context.Context, req mcp.CallToolRequest) (
 	if err != nil {
 		return mcp.NewToolResultError("path is required"), nil
 	}
+	path, err = sandbox.NormalizePath(path)
+	if err != nil {
+		return mcp.NewToolResultError("invalid path"), nil
+	}
+	action := "up"
+	mode := ""
+	if info, statErr := s.mgr.Stat(path); statErr == nil {
+		if info.IsDir {
+			return mcp.NewToolResultError("path is a directory"), nil
+		}
+		key := KeyFromContext(ctx)
+		if key == nil || !perm.Has(key.Permissions, perm.FSWrite) {
+			return mcp.NewToolResultError("file exists and overwriting requires fs_write permission"), nil
+		}
+	} else if errors.Is(statErr, sandbox.ErrNotExist) {
+		// The signature is create-only, so a concurrent create cannot be
+		// silently overwritten between URL generation and PUT.
+		action = "upnew"
+		mode = "new"
+	} else {
+		return s.toolError("prepare upload failed", statErr), nil
+	}
 	ttl, err := s.resolveAccessTTL(req)
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("temporary access unavailable", err), nil
+		return s.toolError("temporary access unavailable", err), nil
 	}
-	exp, sig, err := s.mgr.SignTransfer("up", path, ttl)
+	exp, sig, err := s.mgr.SignTransfer(action, path, ttl)
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("sign failed", err), nil
+		return s.toolError("sign failed", err), nil
 	}
 	q := url.Values{}
 	q.Set("path", path)
+	if mode != "" {
+		q.Set("mode", mode)
+	}
 	q.Set("exp", strconv.FormatInt(exp, 10))
 	q.Set("sig", sig)
 	link := "/transfer/upload?" + q.Encode()
@@ -398,20 +468,24 @@ func (s *Server) handleDownloadURL(ctx context.Context, req mcp.CallToolRequest)
 	if err != nil {
 		return mcp.NewToolResultError("path is required"), nil
 	}
+	path, err = sandbox.NormalizePath(path)
+	if err != nil {
+		return mcp.NewToolResultError("invalid path"), nil
+	}
 	ttl, err := s.resolveAccessTTL(req)
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("temporary access unavailable", err), nil
+		return s.toolError("temporary access unavailable", err), nil
 	}
 	downloadPath, archived, err := s.mgr.PrepareDownload(ctx, path)
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("prepare download failed", err), nil
+		return s.toolError("prepare download failed", err), nil
 	}
 	q := url.Values{}
 	if archived {
 		name := strings.TrimPrefix(downloadPath, sandbox.ArchivePrefix)
 		exp, sig, err := s.mgr.SignTransfer("archive", name, ttl)
 		if err != nil {
-			return mcp.NewToolResultErrorFromErr("sign failed", err), nil
+			return s.toolError("sign failed", err), nil
 		}
 		q.Set("path", name)
 		q.Set("exp", strconv.FormatInt(exp, 10))
@@ -425,7 +499,7 @@ func (s *Server) handleDownloadURL(ctx context.Context, req mcp.CallToolRequest)
 	}
 	exp, sig, err := s.mgr.SignTransfer("down", downloadPath, ttl)
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("sign failed", err), nil
+		return s.toolError("sign failed", err), nil
 	}
 	q.Set("path", downloadPath)
 	q.Set("exp", strconv.FormatInt(exp, 10))
@@ -442,13 +516,17 @@ func (s *Server) handlePreviewURL(ctx context.Context, req mcp.CallToolRequest) 
 	if err != nil {
 		return mcp.NewToolResultError("path is required"), nil
 	}
+	path, err = sandbox.NormalizePath(path)
+	if err != nil {
+		return mcp.NewToolResultError("invalid path"), nil
+	}
 	ttl, err := s.resolveAccessTTL(req)
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("temporary access unavailable", err), nil
+		return s.toolError("temporary access unavailable", err), nil
 	}
 	exp, sig, err := s.mgr.SignTransfer("view", path, ttl)
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("sign failed", err), nil
+		return s.toolError("sign failed", err), nil
 	}
 	q := url.Values{}
 	q.Set("path", path)
@@ -464,8 +542,9 @@ func (s *Server) handlePreviewSiteURL(ctx context.Context, req mcp.CallToolReque
 	if err != nil {
 		return mcp.NewToolResultError("path is required"), nil
 	}
-	if len(path) > 2048 {
-		return mcp.NewToolResultError("path is too long for a preview site"), nil
+	path, err = sandbox.NormalizePath(path)
+	if err != nil {
+		return mcp.NewToolResultError("invalid path"), nil
 	}
 	info, err := s.mgr.Stat(path)
 	if err != nil || !info.IsDir {
@@ -473,11 +552,11 @@ func (s *Server) handlePreviewSiteURL(ctx context.Context, req mcp.CallToolReque
 	}
 	ttl, err := s.resolveAccessTTL(req)
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("temporary access unavailable", err), nil
+		return s.toolError("temporary access unavailable", err), nil
 	}
 	token, exp, err := s.mgr.SignSite(path, ttl)
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("sign failed", err), nil
+		return s.toolError("sign failed", err), nil
 	}
 	link := "/preview-site/" + token + "/"
 	var b strings.Builder
@@ -492,14 +571,15 @@ func (s *Server) handlePreviewSiteURL(ctx context.Context, req mcp.CallToolReque
 
 func (s *Server) handleContainerStatus(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	st := s.mgr.Status(ctx)
+	admin := s.keyIsAdminNow(KeyFromContext(ctx))
 	var b strings.Builder
 	fmt.Fprintf(&b, "available: %v\n", st.Available)
-	if st.DockerError != "" {
-		fmt.Fprintf(&b, "docker_error: %s\n", st.DockerError)
-	}
-	fmt.Fprintf(&b, "runtime: %s\nstate: %s\nrunning: %v\nimage: %s\nnetwork: %s\n",
-		st.Runtime, st.State, st.Running, st.Image, st.Network)
-	if s.keyIsAdmin(KeyFromContext(ctx)) {
+	fmt.Fprintf(&b, "runtime: %s\nstate: %s\nrunning: %v\n", st.Runtime, st.State, st.Running)
+	if admin {
+		if st.DockerError != "" {
+			fmt.Fprintf(&b, "docker_error: %s\n", st.DockerError)
+		}
+		fmt.Fprintf(&b, "image: %s\nnetwork: %s\n", st.Image, st.Network)
 		fmt.Fprintf(&b, "workspace: %s\n", st.Workspace)
 		if st.ContainerID != "" {
 			fmt.Fprintf(&b, "container_id: %s\n", st.ContainerID)
@@ -511,9 +591,12 @@ func (s *Server) handleContainerStatus(ctx context.Context, req mcp.CallToolRequ
 func (s *Server) handleContainerMetrics(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	st, err := s.mgr.Stats(ctx)
 	if err != nil {
-		return mcp.NewToolResultErrorFromErr("metrics failed", err), nil
+		return s.toolError("metrics failed", err), nil
 	}
 	var b strings.Builder
+	if st.Scope != "" {
+		fmt.Fprintf(&b, "scope: %s\n", st.Scope)
+	}
 	fmt.Fprintf(&b, "cpu_percent: %.2f\n", st.CPUPercent)
 	fmt.Fprintf(&b, "memory: %s / %s (%.1f%%)\n", formatBytes(st.MemUsage), formatBytes(st.MemLimit), st.MemPercent)
 	fmt.Fprintf(&b, "network_rx: %s\nnetwork_tx: %s\n", formatBytes(st.NetRx), formatBytes(st.NetTx))
@@ -541,8 +624,10 @@ func (s *Server) handleContainerReset(ctx context.Context, req mcp.CallToolReque
 	wipe := req.GetBool("wipe_workspace", false)
 	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 9*time.Minute)
 	defer cancel()
+	unlock := s.mgr.LockAdminOps()
+	defer unlock()
 	if err := s.mgr.Reset(opCtx, wipe); err != nil {
-		return mcp.NewToolResultErrorFromErr("reset failed", err), nil
+		return s.toolError("reset failed", err), nil
 	}
 	msg := "sandbox reset complete"
 	if wipe {

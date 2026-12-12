@@ -27,6 +27,16 @@ func TestMaskRoundTrip(t *testing.T) {
 	}
 }
 
+func TestKeysFromZeroMaskIsEmptySlice(t *testing.T) {
+	keys := KeysFromMask(0)
+	if keys == nil {
+		t.Fatal("KeysFromMask(0) returned nil; JSON would encode null")
+	}
+	if len(keys) != 0 {
+		t.Fatalf("KeysFromMask(0) = %v, want empty", keys)
+	}
+}
+
 func TestMaskFromKeysIgnoresUnknown(t *testing.T) {
 	mask := MaskFromKeys([]string{"exec", "nope", "  fs_write "})
 	if mask != Exec|FSWrite {

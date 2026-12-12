@@ -12,6 +12,26 @@ fail() {
   exit 1
 }
 
+# A nested bind mount can share the workspace filesystem ID, so -xdev alone
+# cannot protect it from recursive chown. Refuse to prepare such a tree in
+# local mode instead of modifying data outside the intended directory.
+check_nested_mounts() {
+  label="$1"
+  target="$2"
+  [ -r /proc/self/mountinfo ] || fail "$label mount table is not readable"
+  if awk -v root="$target" '$5 != root && index($5, root "/") == 1 { found = 1 } END { exit found ? 0 : 1 }' /proc/self/mountinfo; then
+    fail "$label contains a nested mount; mount the data directory instead of a subdirectory"
+  fi
+}
+
+find_bounded() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 60 find "$@"
+  else
+    find "$@"
+  fi
+}
+
 # Resolve symlinks in the longest existing prefix before the root entrypoint
 # chowns or walks a path. A misconfigured AT_DATA_DIR must never turn into a
 # recursive chown of /etc, /var, a user home, or the filesystem root.
@@ -71,15 +91,31 @@ done
 
 if [ "$(id -u)" = "0" ]; then
   mkdir -p "$data" "$workspace" "$runtime_dir" "$dbdir"
+  for protected in "$runtime_dir/transfers" "$runtime_dir/tmp" "$dbdir"; do
+    [ -L "$protected" ] && fail "$protected must not be a symbolic link"
+  done
   if [ "$runtime" = "local" ]; then
     # The control process keeps root so commands cannot read its environment,
     # /proc entries or the SQLite database. Commands drop to sandbox.
+    check_nested_mounts "workspace" "$workspace"
+    check_nested_mounts "runtime dir" "$runtime_dir"
     chown root:sandbox "$data"
-    chmod 0711 "$data"
-    find "$workspace" -xdev -exec chown -h sandbox:sandbox {} +
-    find "$runtime_dir" -xdev ! -name owner -exec chown -h sandbox:sandbox {} +
-    find "$workspace" -xdev -type d -exec chmod 2770 {} +
-    find "$runtime_dir" -xdev -type d -exec chmod 2770 {} +
+    chmod 0710 "$data"
+    find_bounded "$workspace" -xdev -exec chown -h sandbox:sandbox {} +
+    find_bounded "$runtime_dir" -xdev \
+      ! -name owner \
+      ! -path "$runtime_dir/transfers" ! -path "$runtime_dir/transfers/*" \
+      ! -path "$runtime_dir/tmp" ! -path "$runtime_dir/tmp/*" \
+      -exec chown -h sandbox:sandbox {} +
+    find_bounded "$workspace" -xdev -type d -exec chmod 2770 {} +
+    find_bounded "$runtime_dir" -xdev -type d \
+      ! -path "$runtime_dir/transfers" ! -path "$runtime_dir/transfers/*" \
+      ! -path "$runtime_dir/tmp" ! -path "$runtime_dir/tmp/*" \
+      -exec chmod 2770 {} +
+    mkdir -p "$runtime_dir/transfers" "$runtime_dir/tmp"
+    chown -R root:root "$runtime_dir/transfers" "$runtime_dir/tmp"
+    chmod 0700 "$runtime_dir/transfers"
+    chmod 0750 "$runtime_dir/tmp"
     if [ "$dbdir" != "$data" ]; then
       chown root:root "$dbdir"
       chmod 0700 "$dbdir"

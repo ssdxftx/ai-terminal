@@ -63,6 +63,33 @@ func TestLocalExecAndReset(t *testing.T) {
 	}
 }
 
+func TestLocalExecRecreatesDeletedDirs(t *testing.T) {
+	m := newLocalTestManager(t)
+	ctx := context.Background()
+	if _, err := m.Exec(ctx, "true", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(m.cfg.SandboxWorkspace); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(m.cfg.RuntimeDir); err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.Exec(ctx, "printf recreated", 5*time.Second)
+	if err != nil {
+		t.Fatalf("exec after delete: %v", err)
+	}
+	if res.Stdout != "recreated" {
+		t.Fatalf("stdout = %q", res.Stdout)
+	}
+	for _, dir := range []string{m.cfg.SandboxWorkspace, m.cfg.RuntimeDir} {
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			t.Fatalf("%s was not recreated: %v", dir, err)
+		}
+	}
+}
+
 func TestLocalExecTimeout(t *testing.T) {
 	m := newLocalTestManager(t)
 	res, err := m.Exec(context.Background(), "sleep 5", 200*time.Millisecond)
@@ -137,6 +164,29 @@ func TestLocalSessionOutputCap(t *testing.T) {
 	}
 }
 
+func TestLocalRunCode(t *testing.T) {
+	m := newLocalTestManager(t)
+	res, err := m.RunCode(context.Background(), "sh", "printf run-code-ok", 5*time.Second)
+	if err != nil {
+		t.Fatalf("run_code: %v", err)
+	}
+	if res.ExitCode != 0 || res.Stdout != "run-code-ok" {
+		t.Fatalf("unexpected run_code result: %+v", res)
+	}
+}
+
+func TestLocalSessionDoesNotConsumeStdin(t *testing.T) {
+	m := newLocalTestManager(t)
+	access := SessionAccess{UserID: 1}
+	res, err := m.ExecSession(context.Background(), "cat", "stdin-session", 2*time.Second, access)
+	if err != nil {
+		t.Fatalf("session exec: %v", err)
+	}
+	if res.ExitCode != 0 || res.Stdout != "" {
+		t.Fatalf("command unexpectedly read FIFO stdin: %+v", res)
+	}
+}
+
 func TestLocalEnvironmentAllowlist(t *testing.T) {
 	m := newLocalTestManager(t)
 	t.Setenv("AT_REVIEW_SECRET", "must-not-leak")
@@ -177,5 +227,19 @@ func TestLocalRuntimeDirRecovery(t *testing.T) {
 	}
 	if info, err := os.Stat(filepath.Join(m.runtimeRootDir(), "jobs")); err != nil || !info.IsDir() {
 		t.Fatalf("jobs directory was not recreated: %v", err)
+	}
+}
+
+func TestLocalResetValidatesBeforeDestroyingState(t *testing.T) {
+	m := newLocalTestManager(t)
+	if _, err := m.Exec(context.Background(), "printf keep > keep.txt", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	m.cfg.SandboxMemory = "bogus"
+	if err := m.Reset(context.Background(), true); err == nil {
+		t.Fatal("expected reset to reject invalid memory")
+	}
+	if _, err := os.Stat(m.cfg.SandboxWorkspace + "/keep.txt"); err != nil {
+		t.Fatalf("workspace was destroyed before validation: %v", err)
 	}
 }

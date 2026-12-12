@@ -1,7 +1,10 @@
 package db
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -37,12 +40,16 @@ func TestUsers(t *testing.T) {
 	if err != nil || admins != 1 {
 		t.Fatalf("admins = %d, %v", admins, err)
 	}
-	if err := s.UpdateUserRole(u.ID, "user"); err != nil {
-		t.Fatalf("role: %v", err)
+	if _, err := s.CreateUser("admin2", "h", "admin"); err != nil {
+		t.Fatalf("create second admin: %v", err)
+	}
+	role := "user"
+	if ok, err := s.UpdateUserAtomic(u.ID, &role, nil, false); err != nil || !ok {
+		t.Fatalf("role: ok=%v err=%v", ok, err)
 	}
 	admins, _ = s.CountAdmins()
-	if admins != 0 {
-		t.Fatalf("admins = %d after demotion", admins)
+	if admins != 1 {
+		t.Fatalf("admins = %d after demotion, want 1", admins)
 	}
 	if _, err := s.GetUserByID(999); err != ErrNotFound {
 		t.Fatalf("expected ErrNotFound, got %v", err)
@@ -235,5 +242,113 @@ func TestCreateKeyLimited(t *testing.T) {
 	}
 	if ok || key != nil {
 		t.Fatalf("second key should have been rejected: %+v %v", key, ok)
+	}
+}
+
+func TestCreateJobLimitedGlobalCountExcludesFinished(t *testing.T) {
+	s := openTest(t)
+	uid := int64(11)
+	owner := JobOwner{UserID: &uid}
+	ok, err := s.CreateJobLimited("done", "default", "true", 100, owner, 10, 1)
+	if err != nil || !ok {
+		t.Fatalf("first insert: ok=%v err=%v", ok, err)
+	}
+	if err := s.FinishJob("done", 0, 101); err != nil {
+		t.Fatal(err)
+	}
+	ok, err = s.CreateJobLimited("next", "default", "true", 102, owner, 10, 1)
+	if err != nil || !ok {
+		t.Fatalf("finished history must not consume global running quota: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestCreateFirstUserIsAtomic(t *testing.T) {
+	s := openTest(t)
+	first, created, err := s.CreateFirstUser("admin", "hash")
+	if err != nil || !created || first.Role != "admin" {
+		t.Fatalf("first user: %+v created=%v err=%v", first, created, err)
+	}
+	second, created, err := s.CreateFirstUser("other", "hash2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created || second != nil {
+		t.Fatalf("second first-admin insert should not succeed: %+v", second)
+	}
+	n, err := s.CountAdmins()
+	if err != nil || n != 1 {
+		t.Fatalf("admins = %d, %v, want 1", n, err)
+	}
+}
+
+func TestUpdateUserAtomicCannotDemoteLastAdmin(t *testing.T) {
+	s := openTest(t)
+	a, _ := s.CreateUser("a", "h", "admin")
+	b, _ := s.CreateUser("b", "h", "admin")
+	role := "user"
+	ok, err := s.UpdateUserAtomic(a.ID, &role, nil, false)
+	if err != nil || !ok {
+		t.Fatalf("first demotion: ok=%v err=%v", ok, err)
+	}
+	ok, err = s.UpdateUserAtomic(b.ID, &role, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("second demotion would remove the last admin")
+	}
+	admins, _ := s.CountAdmins()
+	if admins != 1 {
+		t.Fatalf("admins = %d, want 1", admins)
+	}
+}
+
+func TestOpenRejectsSymlinkSidecarBeforeOpening(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.db")
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path+"-wal"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); err == nil {
+		t.Fatal("expected symlink WAL sidecar to be rejected")
+	}
+}
+
+func TestListJobIDsForUserHasNoHiddenPageLimit(t *testing.T) {
+	s := openTest(t)
+	u, err := s.CreateUser("jobs", "h", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 1005; i++ {
+		if err := s.CreateJob("job-"+strconv.Itoa(i), "default", "true", int64(i), JobOwner{UserID: &u.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := s.ListJobIDsForUser(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 1005 {
+		t.Fatalf("ids = %d, want 1005", len(ids))
+	}
+}
+
+func TestCreateSessionForPasswordRejectsStaleHash(t *testing.T) {
+	s := openTest(t)
+	u, err := s.CreateUser("alice", "hash-old", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.CreateSessionForPassword("session", u.ID, "hash-new", time.Hour)
+	if !errors.Is(err, ErrCredentialChanged) {
+		t.Fatalf("err = %v, want ErrCredentialChanged", err)
+	}
+	if err := s.CreateSessionForPassword("session2", u.ID, "hash-old", time.Hour); err != nil {
+		t.Fatalf("valid hash: %v", err)
 	}
 }

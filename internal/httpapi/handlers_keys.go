@@ -132,6 +132,10 @@ func (s *Server) handleUpdateKey(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	if body.Name == nil && body.Permissions == nil && body.Enabled == nil {
+		writeErr(w, http.StatusBadRequest, "nothing to update")
+		return
+	}
 	var name *string
 	if body.Name != nil {
 		v := strings.TrimSpace(*body.Name)
@@ -196,6 +200,10 @@ func (s *Server) handleRotateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.UpdateKeySecret(id, prefix, hash); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "key not found")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "database error")
 		return
 	}

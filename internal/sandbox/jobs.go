@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,11 +23,13 @@ const (
 	// maxJobLogBytes caps a background job's log file. The wrapper keeps
 	// draining the command's output after the cap so the process is never
 	// killed by SIGPIPE; only the first bytes are persisted.
-	maxJobLogBytes      = 8 << 20
-	maxJobCommandBytes  = 64 << 10
-	maxJobsStorageBytes = 1 << 30
-	maxJobsPerUser      = 100
-	maxJobsTotal        = 1000
+	maxJobLogBytes        = 8 << 20
+	maxJobCommandBytes    = 64 << 10
+	maxJobsStorageBytes   = 1 << 30
+	maxJobsStoragePerUser = 256 << 20
+	maxJobsPerUser        = 100
+	maxJobsTotal          = 1000
+	maxRuntimeScanEntries = 100000
 )
 
 var jobIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -75,14 +78,15 @@ func (m *Manager) StartBackground(ctx context.Context, command string, access Jo
 	}
 	m.lifecycle.RLock()
 	meta, err := m.Ensure(ctx)
-	if err == nil {
-		m.beginActivity()
-	}
-	m.lifecycle.RUnlock()
 	if err != nil {
+		m.lifecycle.RUnlock()
 		return "", err
 	}
+	m.beginActivity()
 	defer m.endActivity()
+	// Hold the read lock through script creation and launch so Reset cannot
+	// remove the runtime directory or replace the container in between.
+	defer m.lifecycle.RUnlock()
 	if err := m.ensureRuntimeDirs(); err != nil {
 		return "", err
 	}
@@ -107,7 +111,7 @@ func (m *Manager) StartBackground(ctx context.Context, command string, access Jo
 	script := "#!/bin/sh\n(\n" + command + "\n)\nprintf '%s' \"$?\" > " +
 		shellQuote(runtimeDir+"/jobs/"+id+".exit") + "\n"
 	reserve := int64(len(script)) + maxJobLogBytes
-	if err := m.reserveJobStorage(id, reserve); err != nil {
+	if err := m.reserveJobStorage(id, access.UserID, reserve); err != nil {
 		_ = m.store.DeleteJob(id)
 		return "", err
 	}
@@ -157,8 +161,18 @@ func (m *Manager) StartBackground(ctx context.Context, command string, access Jo
 	return id, nil
 }
 
+func validJobFileName(name string) bool {
+	for _, ext := range []string{".sh", ".log", ".exit", ".pid"} {
+		if strings.HasSuffix(name, ext) {
+			return jobIDPattern.MatchString(strings.TrimSuffix(name, ext))
+		}
+	}
+	return false
+}
+
 // jobsStorageUsage returns the total size of files under the jobs runtime
-// directory. It intentionally counts only regular files.
+// directory. Unexpected entries are removed instead of letting them block every
+// new background job with a permanent scan-limit error.
 func (m *Manager) jobsStorageUsage() (int64, error) {
 	root, err := m.openRuntimeRoot()
 	if err != nil {
@@ -166,6 +180,7 @@ func (m *Manager) jobsStorageUsage() (int64, error) {
 	}
 	defer root.Close()
 	var total int64
+	entries := 0
 	err = fs.WalkDir(root.FS(), "jobs", func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if os.IsNotExist(walkErr) {
@@ -173,8 +188,19 @@ func (m *Manager) jobsStorageUsage() (int64, error) {
 			}
 			return walkErr
 		}
-		if d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+		if p == "jobs" {
 			return nil
+		}
+		if !validJobFileName(d.Name()) || d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+			_ = root.RemoveAll(p)
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		entries++
+		if entries > maxRuntimeScanEntries {
+			return errors.New("job runtime contains too many entries")
 		}
 		info, err := d.Info()
 		if err != nil {
@@ -188,7 +214,7 @@ func (m *Manager) jobsStorageUsage() (int64, error) {
 	return total, err
 }
 
-func (m *Manager) reserveJobStorage(id string, size int64) error {
+func (m *Manager) reserveJobStorage(id string, userID, size int64) error {
 	if size <= 0 || size > maxJobsStorageBytes {
 		return errors.New("job runtime storage limit exceeded")
 	}
@@ -198,17 +224,55 @@ func (m *Manager) reserveJobStorage(id string, size int64) error {
 	if err != nil {
 		return err
 	}
-	if usage+m.jobStorageReserved+size > maxJobsStorageBytes {
-		return errors.New("job runtime storage limit exceeded")
-	}
 	if m.jobStorage == nil {
 		m.jobStorage = make(map[string]int64)
 	}
-	if old, ok := m.jobStorage[id]; ok {
-		m.jobStorageReserved -= old
+	if m.jobStorageOwner == nil {
+		m.jobStorageOwner = make(map[string]int64)
 	}
+	if m.jobStorageUserReserved == nil {
+		m.jobStorageUserReserved = make(map[int64]int64)
+	}
+	old := m.jobStorage[id]
+	oldUser := m.jobStorageOwner[id]
+	userUsage := int64(0)
+	if oldUser != 0 {
+		userUsage = m.jobStorageUserReserved[oldUser]
+		if userUsage < old {
+			userUsage = old
+		}
+	}
+	// Charge the actual on-disk files for this user as well. Reservations
+	// alone would forget jobs that survived a restart.
+	if userID != 0 {
+		actual, err := m.jobsStorageUsageForUser(userID)
+		if err != nil {
+			return err
+		}
+		userUsage = actual + m.jobStorageUserReserved[userID] - old
+		if userID != oldUser {
+			userUsage = actual + m.jobStorageUserReserved[userID]
+		}
+		if userUsage < 0 {
+			userUsage = 0
+		}
+		if userUsage+size > maxJobsStoragePerUser {
+			return fmt.Errorf("job runtime storage limit exceeded for this user (max %d bytes)", maxJobsStoragePerUser)
+		}
+	}
+	if usage+m.jobStorageReserved-old+size > maxJobsStorageBytes {
+		return errors.New("job runtime storage limit exceeded")
+	}
+	m.jobStorageReserved -= old
 	m.jobStorage[id] = size
+	m.jobStorageOwner[id] = userID
 	m.jobStorageReserved += size
+	if oldUser != 0 {
+		m.jobStorageUserReserved[oldUser] -= old
+	}
+	if userID != 0 {
+		m.jobStorageUserReserved[userID] += size
+	}
 	return nil
 }
 
@@ -216,7 +280,15 @@ func (m *Manager) releaseJobStorage(id string) {
 	m.jobStorageMu.Lock()
 	if size, ok := m.jobStorage[id]; ok {
 		m.jobStorageReserved -= size
+		userID := m.jobStorageOwner[id]
+		if userID != 0 {
+			m.jobStorageUserReserved[userID] -= size
+			if m.jobStorageUserReserved[userID] <= 0 {
+				delete(m.jobStorageUserReserved, userID)
+			}
+		}
 		delete(m.jobStorage, id)
+		delete(m.jobStorageOwner, id)
 	}
 	m.jobStorageMu.Unlock()
 }
@@ -224,8 +296,36 @@ func (m *Manager) releaseJobStorage(id string) {
 func (m *Manager) resetJobStorage() {
 	m.jobStorageMu.Lock()
 	m.jobStorage = nil
+	m.jobStorageOwner = nil
+	m.jobStorageUserReserved = nil
 	m.jobStorageReserved = 0
 	m.jobStorageMu.Unlock()
+}
+
+func (m *Manager) jobsStorageUsageForUser(userID int64) (int64, error) {
+	if userID == 0 {
+		return 0, nil
+	}
+	ids, err := m.store.ListJobIDsForUser(userID)
+	if err != nil {
+		return 0, err
+	}
+	root, err := m.openRuntimeRoot()
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	var total int64
+	for _, id := range ids {
+		for _, ext := range []string{".sh", ".log", ".exit", ".pid"} {
+			info, err := root.Lstat(filepath.Join("jobs", id+ext))
+			if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				continue
+			}
+			total += info.Size()
+		}
+	}
+	return total, nil
 }
 
 func (m *Manager) checkJobQuota(userID int64) error {
@@ -238,12 +338,12 @@ func (m *Manager) checkJobQuota(userID int64) error {
 			return fmt.Errorf("too many running background jobs for this user (max %d)", maxJobsPerUser)
 		}
 	}
-	n, err := m.store.CountJobs()
+	n, err := m.store.CountRunningJobs()
 	if err != nil {
 		return err
 	}
 	if n >= maxJobsTotal {
-		return fmt.Errorf("too many background jobs (max %d); clean up old jobs first", maxJobsTotal)
+		return fmt.Errorf("too many running background jobs (max %d); retry after jobs finish", maxJobsTotal)
 	}
 	return nil
 }
@@ -321,24 +421,34 @@ func (m *Manager) refreshJobState(ctx context.Context, job *db.Job, probeGone bo
 	id := job.ID
 	if b, err := m.readRuntimeLimit("jobs/"+id+".exit", 64); err == nil {
 		code, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-		if perr == nil {
+		// A writable runtime directory lets a command create an exit marker
+		// while its wrapper is still alive. Only accept the marker after the
+		// wrapper PID is gone or no longer matches.
+		if !m.jobExitStillRunning(ctx, job) {
 			now := time.Now().Unix()
-			_ = m.store.FinishJob(id, code, now)
+			status := "finished"
+			if perr != nil {
+				status = "failed"
+				code = -1
+			}
+			_ = m.store.SetJobFinished(id, status, code, now)
 			m.releaseJobStorage(id)
-			job.Status = "finished"
+			job.Status = status
 			job.ExitCode = &code
 			job.FinishedAt = &now
 			return
 		}
 	} else if errors.Is(err, ErrNotRegular) || errors.Is(err, ErrFileTooBig) {
-		now := time.Now().Unix()
-		code := int64(-1)
-		_ = m.store.SetJobFinished(id, "failed", code, now)
-		m.releaseJobStorage(id)
-		job.Status = "failed"
-		job.ExitCode = &code
-		job.FinishedAt = &now
-		return
+		if !m.jobExitStillRunning(ctx, job) {
+			now := time.Now().Unix()
+			code := int64(-1)
+			_ = m.store.SetJobFinished(id, "failed", code, now)
+			m.releaseJobStorage(id)
+			job.Status = "failed"
+			job.ExitCode = &code
+			job.FinishedAt = &now
+			return
+		}
 	}
 	if probeGone && m.jobGone(ctx, id, job) {
 		code := int64(-1)
@@ -349,6 +459,72 @@ func (m *Manager) refreshJobState(ctx context.Context, job *db.Job, probeGone bo
 		job.ExitCode = &code
 		job.FinishedAt = &now
 	}
+}
+
+func (m *Manager) jobExitStillRunning(ctx context.Context, job *db.Job) bool {
+	if !m.isLocal() && m.docker() == nil {
+		// Without Docker we cannot inspect the container. Treat the job as
+		// unresolved instead of crashing the reconciler or marking it dead.
+		return true
+	}
+	b, err := m.readRuntimeLimit("jobs/"+job.ID+".pid", 64)
+	if err != nil {
+		// Without a pid file, scan the process table for the wrapper script.
+		// A command that deletes its pid file must not make a live job look
+		// finished, but a genuinely exited job must still be recoverable.
+		alive, scanErr := m.jobProcessAlive(ctx, job.ID)
+		if scanErr != nil {
+			return true
+		}
+		return alive
+	}
+	pid, err := parsePID(string(b))
+	if err != nil {
+		alive, scanErr := m.jobProcessAlive(ctx, job.ID)
+		if scanErr != nil {
+			return true
+		}
+		return alive
+	}
+	meta, err := m.store.GetSandbox(DefaultID)
+	if err != nil || meta.ContainerID == "" {
+		return false
+	}
+	ok, err := m.jobPIDMatches(ctx, meta.ContainerID, job.ID, pid)
+	if err != nil {
+		return true
+	}
+	return ok
+}
+
+// jobProcessAlive scans /proc for a process whose command line references the
+// job wrapper. It is used when the writable .pid file is missing or malformed.
+func (m *Manager) jobProcessAlive(ctx context.Context, id string) (bool, error) {
+	if !m.isLocal() && m.docker() == nil {
+		return false, ErrDockerUnavailable
+	}
+	meta, err := m.store.GetSandbox(DefaultID)
+	if err != nil || meta.ContainerID == "" {
+		return false, nil
+	}
+	script := fmt.Sprintf(`found=0
+self=$$
+for p in /proc/[0-9]*; do
+  [ "${p##*/}" = "$self" ] && continue
+  [ -r "$p/cmdline" ] || continue
+  cmd=$(tr '\000' ' ' < "$p/cmdline" 2>/dev/null) || continue
+  case "$cmd" in
+    *"jobs/%s.sh"*) found=1; break ;;
+  esac
+done
+[ "$found" = 1 ]`, id)
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, code, err := m.execRaw(checkCtx, meta.ContainerID, []string{"sh", "-c", script})
+	if err != nil {
+		return false, err
+	}
+	return code == 0, nil
 }
 
 // RefreshRunningJobs reconciles all running jobs from their runtime state.
@@ -405,11 +581,19 @@ func (m *Manager) StartJobReconciler(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	go func() {
 		defer ticker.Stop()
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("job reconciler panic", "panic", r)
+			}
+		}()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if !m.isLocal() && m.docker() == nil {
+					continue
+				}
 				m.RefreshRunningJobs(ctx)
 			}
 		}
@@ -439,11 +623,13 @@ func (m *Manager) jobGone(ctx context.Context, id string, job *db.Job) bool {
 	defer m.lifecycle.RUnlock()
 	b, err := m.readRuntimeLimit("jobs/"+id+".pid", 64)
 	if err != nil {
-		return true
+		alive, scanErr := m.jobProcessAlive(ctx, id)
+		return scanErr == nil && !alive
 	}
 	pid, err := parsePID(string(b))
 	if err != nil {
-		return true
+		alive, scanErr := m.jobProcessAlive(ctx, id)
+		return scanErr == nil && !alive
 	}
 	meta, err := m.store.GetSandbox(DefaultID)
 	if err != nil || meta.ContainerID == "" {
@@ -492,21 +678,29 @@ func (m *Manager) killJob(ctx context.Context, id string, job *db.Job) error {
 		pid, pidErr = parsePID(string(pidBytes))
 	}
 	if pidErr != nil {
-		// The pid file can be missing or replaced while the wrapper is still
-		// starting. Only report "killed" when an exit marker proves the job is
-		// already gone; otherwise leave it running so the caller can retry.
-		if b, err := m.readRuntimeLimit("jobs/"+id+".exit", 64); err == nil {
-			code, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-			if perr != nil {
-				return errors.New("job exit marker is invalid; cannot confirm termination")
-			}
-			now := time.Now().Unix()
-			_ = m.store.FinishJob(id, code, now)
-			m.releaseJobStorage(id)
-			m.touch()
-			return nil
+		// A command can delete or replace .pid. Fall back to the actual process
+		// table instead of permanently refusing to terminate the job.
+		if !m.isLocal() && m.docker() == nil {
+			return ErrDockerUnavailable
 		}
-		return errors.New("job pid is unavailable; cannot confirm termination")
+		meta, e := m.store.GetSandbox(DefaultID)
+		if e != nil || meta.ContainerID == "" {
+			return errors.New("sandbox is not running; cannot confirm job termination")
+		}
+		killCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		alive, err := m.killJobProcesses(killCtx, meta.ContainerID, id)
+		if err != nil {
+			return fmt.Errorf("terminate job: %w", err)
+		}
+		if alive {
+			return errors.New("job is still running after SIGKILL")
+		}
+		now := time.Now().Unix()
+		_ = m.store.SetJobFinished(id, "killed", -1, now)
+		m.releaseJobStorage(id)
+		m.touch()
+		return nil
 	}
 	meta, e := m.store.GetSandbox(DefaultID)
 	if e != nil || meta.ContainerID == "" {
@@ -546,6 +740,47 @@ exit 0`, pid, pid, pid, pid, pid, pid, pid)
 	m.releaseJobStorage(id)
 	m.touch()
 	return nil
+}
+
+// killJobProcesses terminates every process whose command line references the
+// job wrapper and reports whether any process is still alive afterwards.
+func (m *Manager) killJobProcesses(ctx context.Context, containerID, id string) (bool, error) {
+	script := fmt.Sprintf(`pids=""
+self=$$
+for p in /proc/[0-9]*; do
+  [ "${p##*/}" = "$self" ] && continue
+  [ -r "$p/cmdline" ] || continue
+  cmd=$(tr '\000' ' ' < "$p/cmdline" 2>/dev/null) || continue
+  case "$cmd" in
+    *"jobs/%s.sh"*) pids="$pids $p" ;;
+  esac
+done
+for p in $pids; do
+  kill -TERM -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
+done
+i=0
+while [ "$i" -lt 30 ]; do
+  left=""
+  for p in $pids; do
+    kill -0 "$p" 2>/dev/null && left="$left $p"
+  done
+  [ -z "$left" ] && exit 0
+  i=$((i+1))
+  sleep 0.1
+done
+for p in $pids; do
+  kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
+done
+sleep 0.2
+for p in $pids; do
+  kill -0 "$p" 2>/dev/null && exit 1
+done
+exit 0`, id)
+	_, code, err := m.execRaw(ctx, containerID, []string{"sh", "-c", script})
+	if err != nil {
+		return false, err
+	}
+	return code != 0, nil
 }
 
 // ListJobs returns recent jobs for administrators and cleanup.
@@ -590,22 +825,26 @@ func (m *Manager) enrichJobs(ctx context.Context, jobs []*db.Job) []*JobView {
 // olderThan. Running jobs are reconciled first and skipped while still alive,
 // so a long-running service is never removed just because it was created early.
 func (m *Manager) CleanupJobs(olderThan time.Duration) (int, error) {
-	return m.cleanupJobs(olderThan, 0)
+	return m.cleanupJobs(olderThan, 0, true)
 }
 
-// CleanupJobsForUser removes only the caller's finished jobs.
+// CleanupJobsForUser removes only the caller's finished jobs. It deliberately
+// skips the global running-job reconciliation: a user-triggered cleanup must
+// not become a cheap way to amplify expensive sandbox execs.
 func (m *Manager) CleanupJobsForUser(userID int64, olderThan time.Duration) (int, error) {
 	if userID == 0 {
 		return 0, errors.New("user id is required")
 	}
-	return m.cleanupJobs(olderThan, userID)
+	return m.cleanupJobs(olderThan, userID, false)
 }
 
-func (m *Manager) cleanupJobs(olderThan time.Duration, userID int64) (int, error) {
+func (m *Manager) cleanupJobs(olderThan time.Duration, userID int64, reconcile bool) (int, error) {
 	cutoff := time.Now().Add(-olderThan).Unix()
-	reconcileCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	m.RefreshRunningJobs(reconcileCtx)
+	if reconcile {
+		reconcileCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		m.RefreshRunningJobs(reconcileCtx)
+	}
 
 	root, rootErr := m.openRuntimeRoot()
 	if rootErr != nil {
@@ -629,6 +868,7 @@ func (m *Manager) cleanupJobs(olderThan time.Duration, userID int64) (int, error
 		if len(jobs) == 0 {
 			break
 		}
+		removedThisBatch := 0
 		for _, j := range jobs {
 			if err := removeJobFilesRoot(root, j.ID); err != nil {
 				// Keep the database row so the files can be retried later.
@@ -639,6 +879,10 @@ func (m *Manager) cleanupJobs(olderThan time.Duration, userID int64) (int, error
 			}
 			m.releaseJobStorage(j.ID)
 			removed++
+			removedThisBatch++
+		}
+		if removedThisBatch == 0 {
+			break
 		}
 	}
 	return removed, nil
@@ -688,7 +932,7 @@ func (m *Manager) removeJobFiles(id string) {
 
 func removeJobFilesRoot(root *os.Root, id string) error {
 	for _, ext := range []string{".sh", ".log", ".exit", ".pid"} {
-		if err := root.Remove(filepath.Join("jobs", id+ext)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := root.RemoveAll(filepath.Join("jobs", id+ext)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
