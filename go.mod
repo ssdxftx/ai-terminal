@@ -6,7 +6,7 @@ toolchain go1.26.12
 
 require (
 	github.com/docker/docker v28.5.2+incompatible
-	github.com/mark3labs/mcp-go v1.7.0
+	github.com/mark3labs/mcp-go v1.9.0
 	golang.org/x/crypto v0.60.0
 	golang.org/x/sys v0.50.0
 	modernc.org/sqlite v1.64.0
