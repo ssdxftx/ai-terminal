@@ -145,7 +145,7 @@ func (m *Manager) StartBackground(ctx context.Context, command string, access Jo
 		"for p in /proc/[0-9]*; do\n" +
 		"  pid=${p##*/}\n" +
 		"  [ \"$pid\" = \"$self\" ] && continue\n" +
-		"  envs=$(tr '\\000' '\\n' < \"$p/environ\" 2>/dev/null) || envs=\"\"\n" +
+		"  envs=$(tr '\\000' '\\n' 2>/dev/null < \"$p/environ\") || envs=\"\"\n" +
 		"  printf '%s\\n' \"$envs\" | grep -Fqx \"AT_JOB_ID=$AT_JOB_ID\" && kill -KILL \"$pid\" 2>/dev/null || true\n" +
 		"done\n" +
 		"printf '%s' \"$status\" > " + shellQuote(runtimeDir+"/jobs/"+id+".exit") + "\n"
@@ -601,11 +601,11 @@ func (m *Manager) jobPIDMatches(ctx context.Context, containerID, id string, pid
 	script := fmt.Sprintf(`p=%d
 id='%s'
 kill -0 "$p" 2>/dev/null || exit 1
-cmd=$(tr '\000' ' ' < /proc/"$p"/cmdline 2>/dev/null) || cmd=""
+cmd=$(tr '\000' ' ' 2>/dev/null < /proc/"$p"/cmdline) || cmd=""
 case "$cmd" in
   *"jobs/$id.sh"*) exit 0 ;;
 esac
-envs=$(tr '\000' '\n' < /proc/"$p"/environ 2>/dev/null) || envs=""
+envs=$(tr '\000' '\n' 2>/dev/null < /proc/"$p"/environ) || envs=""
 printf '%%s\n' "$envs" | grep -Fqx "AT_JOB_ID=$id" && exit 0
 exit 1`, pid, id)
 	_, code, err := m.execRaw(checkCtx, containerID, []string{"sh", "-c", script})
@@ -917,11 +917,11 @@ func (m *Manager) jobProcessAliveUncached(ctx context.Context, id string) (bool,
 self=$$
 for p in /proc/[0-9]*; do
   [ "${p##*/}" = "$self" ] && continue
-  cmd=$(tr '\000' ' ' < "$p/cmdline" 2>/dev/null) || cmd=""
+  cmd=$(tr '\000' ' ' 2>/dev/null < "$p/cmdline") || cmd=""
   case "$cmd" in
     *"jobs/%s.sh"*) found=1; break ;;
   esac
-  envs=$(tr '\000' '\n' < "$p/environ" 2>/dev/null) || continue
+  envs=$(tr '\000' '\n' 2>/dev/null < "$p/environ") || continue
   printf '%%s\n' "$envs" | grep -Fqx "AT_JOB_ID=%s" && { found=1; break; }
 done
 [ "$found" = 1 ]`, id, id)
@@ -1308,12 +1308,12 @@ self=$$
 for p in /proc/[0-9]*; do
   [ "${p##*/}" = "$self" ] && continue
   match=0
-  cmd=$(tr '\000' ' ' < "$p/cmdline" 2>/dev/null) || cmd=""
+  cmd=$(tr '\000' ' ' 2>/dev/null < "$p/cmdline") || cmd=""
   case "$cmd" in
     *"jobs/%s.sh"*) match=1 ;;
   esac
   if [ "$match" = 0 ]; then
-    envs=$(tr '\000' '\n' < "$p/environ" 2>/dev/null) || envs=""
+    envs=$(tr '\000' '\n' 2>/dev/null < "$p/environ") || envs=""
     printf '%%s\n' "$envs" | grep -Fqx "AT_JOB_ID=%s" && match=1
   fi
   [ "$match" = 1 ] && pids="$pids ${p##*/}"

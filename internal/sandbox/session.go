@@ -711,7 +711,7 @@ func (m *Manager) sessionShellAlive(ctx context.Context, containerID, id, genera
 	script := fmt.Sprintf(`p=%d
 id=%s
 kill -0 "$p" 2>/dev/null || exit 1
-cmd=$(tr '\000' ' ' < /proc/"$p"/cmdline 2>/dev/null) || cmd=""
+cmd=$(tr '\000' ' ' 2>/dev/null < /proc/"$p"/cmdline) || cmd=""
 case "$cmd" in
   *"sessions/$id "*|*"sessions/$id") exit 0 ;;
 esac
@@ -719,7 +719,7 @@ fd0=$(readlink /proc/"$p"/fd/0 2>/dev/null) || fd0=""
 case "$fd0" in
   *"sessions/$id/in"*) exit 0 ;;
 esac
-envs=$(tr '\000' '\n' < /proc/"$p"/environ 2>/dev/null) || envs=""
+envs=$(tr '\000' '\n' 2>/dev/null < /proc/"$p"/environ) || envs=""
 printf '%%s\n' "$envs" | grep -Fqx "AT_SESSION_ID=$id" && exit 0
 exit 1`, pid, shellQuote(id))
 	_, code, err := m.execRaw(checkCtx, containerID, []string{"sh", "-c", script})
@@ -861,7 +861,7 @@ pid_matches() {
   self=$$
   [ "$p" = "$self" ] && return 1
   kill -0 "$p" 2>/dev/null || return 1
-  cmd=$(tr '\000' ' ' < /proc/"$p"/cmdline 2>/dev/null) || return 1
+  cmd=$(tr '\000' ' ' 2>/dev/null < /proc/"$p"/cmdline) || return 1
   case "$cmd" in
     *"sessions/$sid "*|*"sessions/$sid") return 0 ;;
   esac
@@ -1076,7 +1076,7 @@ for f in "$dir/shell.pid" "$dir/keep.pid"; do
   if [ -n "$gen" ] && [ "$g" != "$gen" ]; then mismatch=1; continue; fi
   [ "$p" = "$self" ] && continue
   kill -0 "$p" 2>/dev/null || continue
-  cmd=$(tr '\000' ' ' < /proc/"$p"/cmdline 2>/dev/null) || { incomplete=1; continue; }
+  cmd=$(tr '\000' ' ' 2>/dev/null < /proc/"$p"/cmdline) || { incomplete=1; continue; }
   case "$cmd" in
     *"sessions/%s "*|*"sessions/%s") exit 0 ;;
   esac
@@ -1084,7 +1084,7 @@ for f in "$dir/shell.pid" "$dir/keep.pid"; do
   case "$fd0" in
     *"sessions/%s/in"*) exit 0 ;;
   esac
-  envs=$(tr '\000' '\n' < /proc/"$p"/environ 2>/dev/null) || { incomplete=1; continue; }
+  envs=$(tr '\000' '\n' 2>/dev/null < /proc/"$p"/environ) || { incomplete=1; continue; }
   printf '%%s\n' "$envs" | grep -Fqx "AT_SESSION_ID=%s" && exit 0
 done
 [ "$mismatch" = 1 ] && exit 2
@@ -1133,7 +1133,7 @@ sid=%s
 self=$$
 for p in /proc/[0-9]*; do
   [ "${p##*/}" = "$self" ] && continue
-  cmd=$(tr '\000' ' ' < "$p/cmdline" 2>/dev/null) || continue
+  cmd=$(tr '\000' ' ' 2>/dev/null < "$p/cmdline") || continue
   case "$cmd" in
     *"sessions/$sid "*|*"sessions/$sid") exit 0 ;;
   esac
@@ -1141,7 +1141,7 @@ for p in /proc/[0-9]*; do
   case "$fd0" in
     *"sessions/$sid/in"*) exit 0 ;;
   esac
-  envs=$(tr '\000' '\n' < "$p/environ" 2>/dev/null) || continue
+  envs=$(tr '\000' '\n' 2>/dev/null < "$p/environ") || continue
   printf '%%s\n' "$envs" | grep -Fqx "AT_SESSION_ID=$sid" && exit 0
 done
 exit 1`, shellQuote(m.runtimeExecDir()+"/sessions/"+sessionID), shellQuote(sessionID))
@@ -1181,7 +1181,7 @@ pids=""
 for p in /proc/[0-9]*; do
   [ "${p##*/}" = "$self" ] && continue
   match=0
-  cmd=$(tr '\000' ' ' < "$p/cmdline" 2>/dev/null) || cmd=""
+  cmd=$(tr '\000' ' ' 2>/dev/null < "$p/cmdline") || cmd=""
   case "$cmd" in
     *"sessions/$sid "*|*"sessions/$sid") match=1 ;;
   esac
@@ -1192,7 +1192,7 @@ for p in /proc/[0-9]*; do
     esac
   fi
   if [ "$match" = 0 ]; then
-    envs=$(tr '\000' '\n' < "$p/environ" 2>/dev/null) || envs=""
+    envs=$(tr '\000' '\n' 2>/dev/null < "$p/environ") || envs=""
     printf '%%s\n' "$envs" | grep -Fqx "AT_SESSION_ID=$sid" && match=1
   fi
   [ "$match" = 1 ] && pids="$pids ${p##*/}"
@@ -1751,7 +1751,7 @@ func (m *Manager) killSession(ctx context.Context, sessionID, generation string)
 		script := fmt.Sprintf(`p=%d
 id=%s
 kill -0 "$p" 2>/dev/null || exit 0
-cmd=$(tr '\000' ' ' < /proc/"$p"/cmdline 2>/dev/null) || exit 1
+cmd=$(tr '\000' ' ' 2>/dev/null < /proc/"$p"/cmdline) || exit 1
 case "$cmd" in
   *"sessions/$id "*|*"sessions/$id") ;;
   *)

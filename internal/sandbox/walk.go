@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"sort"
 )
 
 // walkRoot visits entries below start in bounded directory batches. Unlike
@@ -34,6 +35,9 @@ func walkRootDir(ctx context.Context, root *os.Root, dir *os.File, rel string, f
 			return err
 		}
 		entries, readErr := dir.ReadDir(256)
+		sort.Slice(entries, func(i, j int) bool {
+			return entries[i].Name() < entries[j].Name()
+		})
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
 				return err

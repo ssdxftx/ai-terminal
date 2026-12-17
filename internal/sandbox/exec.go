@@ -379,11 +379,11 @@ pids=""
 for p in /proc/[0-9]*; do
   pid=${p##*/}
   [ "$pid" = "$self" ] && continue
-  cmd=$(tr '\000' ' ' < "$p/cmdline" 2>/dev/null) || cmd=""
+  cmd=$(tr '\000' ' ' 2>/dev/null < "$p/cmdline") || cmd=""
   match=0
   case " $cmd " in *" $token "*) match=1 ;; esac
   if [ "$match" = 0 ]; then
-    envs=$(tr '\000' '\n' < "$p/environ" 2>/dev/null) || envs=""
+    envs=$(tr '\000' '\n' 2>/dev/null < "$p/environ") || envs=""
     printf '%%s\n' "$envs" | grep -Fqx "$envneedle" && match=1
   fi
   [ "$match" = 1 ] && pids="$pids $pid"

@@ -49,5 +49,5 @@ ENV AT_DATA_DIR=/data \
 VOLUME ["/data"]
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD-SHELL addr="${AT_LISTEN_ADDR:-:8080}"; port="${addr##*:}"; wget -qO- "http://127.0.0.1:$port/healthz" >/dev/null || exit 1
+    CMD addr="${AT_LISTEN_ADDR:-:8080}"; port="${addr##*:}"; wget -qO- "http://127.0.0.1:$port/healthz" >/dev/null || exit 1
 ENTRYPOINT ["/app/entrypoint.sh"]
