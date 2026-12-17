@@ -10,19 +10,59 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
-          go-version-file: go.mod
+          go-version: '1.26.12'
           cache: true
       - name: Format check
         run: test -z "$(gofmt -l .)"
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test -race ./...
+        run: go test -race -count=1 -p 1 ./...
       - name: Vulnerability scan
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+        run: |
+          set +e
+          go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 -format sarif ./... > govulncheck.sarif
+          govuln_rc=$?
+          set -e
+          if [ "$govuln_rc" -ne 0 ] && [ "$govuln_rc" -ne 3 ]; then
+            echo "govulncheck failed with exit code ${govuln_rc}" >&2
+            exit "$govuln_rc"
+          fi
+          GOVULNCHECK_RC="$govuln_rc" python3 - <<'PY'
+          import json, os, sys
+          from datetime import date
+          # Accepted no-fix advisories live in a reviewed allowlist. Every
+          # other finding still fails the job, and expired reviews fail too.
+          with open(".github/govulncheck-allow.json", encoding="utf-8") as f:
+              allowlist = json.load(f)
+          advisories = allowlist.get("advisories", [])
+          for item in advisories:
+              review_by = item.get("review_by")
+              if review_by and date.fromisoformat(review_by) < date.today():
+                  print("expired vulnerability allowlist entry:", item.get("id", "?"), review_by)
+                  sys.exit(1)
+          allowed = {item["id"] for item in advisories}
+          with open("govulncheck.sarif", encoding="utf-8") as f:
+              sarif = json.load(f)
+          found = {
+              result.get("ruleId", "")
+              for run in sarif.get("runs", [])
+              for result in run.get("results", [])
+          }
+          unexpected = sorted(found - allowed)
+          if unexpected:
+              print("unexpected vulnerabilities:", ", ".join(unexpected))
+              sys.exit(1)
+          expected_rc = int(os.environ.get("GOVULNCHECK_RC", "0"))
+          if expected_rc == 3 and not found:
+              print("govulncheck exited with findings but produced no SARIF rules")
+              sys.exit(1)
+          print("vulnerability scan passed; allowed advisories:", ", ".join(sorted(allowed)) or "none")
+          PY
       - name: Build
         run: go build ./...

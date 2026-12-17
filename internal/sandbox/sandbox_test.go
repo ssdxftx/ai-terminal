@@ -156,7 +156,7 @@ func TestCleanupJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	removed, err := m.CleanupJobs(7 * 24 * time.Hour)
+	removed, err := m.CleanupJobs(context.Background(), 7*24*time.Hour)
 	if err != nil {
 		t.Fatalf("cleanup: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestCleanupJobsKeepsRecentlyFinished(t *testing.T) {
 	if err := m.store.FinishJob("late", 0, recentFinish); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.CleanupJobs(7 * 24 * time.Hour); err != nil {
+	if _, err := m.CleanupJobs(context.Background(), 7*24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.store.GetJob("late"); err != nil {
@@ -195,7 +195,7 @@ func TestCleanupJobsKeepsRunning(t *testing.T) {
 	if err := m.store.CreateJob("long", DefaultID, "sleep 100", oldCreated, db.JobOwner{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.CleanupJobs(7 * 24 * time.Hour); err != nil {
+	if _, err := m.CleanupJobs(context.Background(), 7*24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	job, err := m.store.GetJob("long")
@@ -234,7 +234,9 @@ func TestCleanupArchivesIgnoresNonRegular(t *testing.T) {
 	if err := os.Chtimes(fifo, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
-	m.cleanupArchives(root, maxArchiveCount)
+	if _, _, err := m.cleanupArchives(root, maxArchiveCount); err != nil {
+		t.Fatalf("cleanup archives: %v", err)
+	}
 	if _, err := os.Lstat(fifo); err != nil {
 		t.Fatalf("non-regular archive should remain: %v", err)
 	}
@@ -298,6 +300,28 @@ func TestWorkspaceQuotaRejectsOversizedWrite(t *testing.T) {
 	}
 	if got, _, _, err := m.ReadFile("a.txt", 100); err != nil || got != "12345678" {
 		t.Fatalf("file changed after rejected edit: %q, %v", got, err)
+	}
+}
+
+func TestWorkspaceQuotaCountsUserAtWriteFiles(t *testing.T) {
+	m := newTestManager(t)
+	m.cfg.WorkspaceQuota = 100
+	first := strings.Repeat("x", 100)
+	if err := m.WriteFile(".at-write-user", first); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	used, err := m.WorkspaceUsage(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used != int64(len(first)) {
+		t.Fatalf("usage = %d, want %d", used, len(first))
+	}
+	if err := m.WriteFile(".at-write-second", "x"); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("second write err = %v, want ErrQuotaExceeded", err)
+	}
+	if got, _, _, err := m.ReadFile(".at-write-user", 200); err != nil || got != first {
+		t.Fatalf("user file was removed or changed: %q, %v", got, err)
 	}
 }
 
@@ -365,5 +389,90 @@ func TestDeleteContextHonorsCancellation(t *testing.T) {
 	}
 	if _, _, _, err := m.ReadFile("dir/a.txt", 10); err != nil {
 		t.Fatalf("file should remain: %v", err)
+	}
+}
+
+func TestExecEnvironmentUsesWritableHome(t *testing.T) {
+	env := execEnvironment()
+	joined := strings.Join(env, "\n")
+	if !strings.Contains(joined, "HOME=/tmp") || !strings.Contains(joined, "TMPDIR=/tmp") {
+		t.Fatalf("exec environment = %v", env)
+	}
+}
+
+func TestKillUserJobsFailureKeepsRunningStatus(t *testing.T) {
+	m := newTestManager(t)
+	uid := int64(7)
+	owner := db.JobOwner{UserID: &uid}
+	if err := m.store.CreateJob("retry-job", DefaultID, "sleep 60", time.Now().Unix(), owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.KillUserJobs(context.Background(), uid); err == nil {
+		t.Fatal("expected kill failure without a sandbox")
+	}
+	job, err := m.store.GetJob("retry-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != "running" {
+		t.Fatalf("status = %q, want running for retry", job.Status)
+	}
+}
+
+func TestKillJobTerminalStillProbesProcesses(t *testing.T) {
+	m := newTestManager(t)
+	if err := m.store.CreateJob("done-job", DefaultID, "true", time.Now().Unix(), db.JobOwner{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.store.SetJobFinished("done-job", "finished", 0, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	job, err := m.store.GetJob("done-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.killJob(context.Background(), "done-job", job); err == nil {
+		t.Fatal("terminal job kill skipped process verification")
+	}
+}
+
+func TestSearchSingleFileAppliesGlob(t *testing.T) {
+	m := newTestManager(t)
+	if err := os.WriteFile(filepath.Join(m.cfg.SandboxWorkspace, "note.txt"), []byte("needle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hits, _, err := m.Search(context.Background(), "note.txt", "needle", "*.go", false, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("single file ignored glob: %+v", hits)
+	}
+	hits, _, err = m.Search(context.Background(), "note.txt", "needle", "*.txt", false, 10)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("matching glob hits=%+v err=%v", hits, err)
+	}
+}
+
+func TestCleanupArchivesReturnsScanError(t *testing.T) {
+	m := newTestManager(t)
+	if err := m.ensureRuntimeDirs(); err != nil {
+		t.Fatal(err)
+	}
+	root, err := m.openRuntimeRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.RemoveAll("transfers"); err != nil {
+		t.Fatal(err)
+	}
+	f, err := root.OpenFile("transfers", os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, _, err := m.cleanupArchives(root, maxArchiveCount); err == nil {
+		t.Fatal("expected archive scan error for a non-directory transfers entry")
 	}
 }

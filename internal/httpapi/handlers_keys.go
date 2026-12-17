@@ -76,6 +76,16 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "key name is too long")
 		return
 	}
+	releaseUser := func() {}
+	if s.mgr != nil {
+		var err error
+		releaseUser, err = s.mgr.BeginUserOperation(user.ID)
+		if err != nil {
+			writeErr(w, http.StatusConflict, "account is being modified; retry")
+			return
+		}
+	}
+	defer releaseUser()
 	s.keyMu.Lock()
 	defer s.keyMu.Unlock()
 	if n, err := s.store.CountKeysByUser(user.ID); err != nil {
@@ -104,7 +114,7 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusTooManyRequests, "too many API keys")
 		return
 	}
-	_ = s.store.AddAudit(&user.ID, &key.ID, "key_create", name, s.clientIP(r))
+	s.addAudit(&user.ID, &key.ID, "key_create", name, s.clientIP(r))
 	writeJSON(w, http.StatusCreated, map[string]any{"key": toKeyView(key), "secret": plain})
 }
 
@@ -117,7 +127,11 @@ func (s *Server) handleUpdateKey(w http.ResponseWriter, r *http.Request) {
 	}
 	key, err := s.store.GetKeyByID(id)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "key not found")
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "key not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "database error")
 		return
 	}
 	if !s.canManageKey(user, key) {
@@ -170,11 +184,18 @@ func (s *Server) handleUpdateKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if mask != nil {
 		key.Permissions = *mask
+		// Concurrent PATCH requests can race with the old snapshot. Always
+		// cancel active streams after a permissions update; clients can
+		// reconnect with the current permissions.
+		s.closeKeyStreams(id)
 	}
 	if body.Enabled != nil {
 		key.Enabled = *body.Enabled
+		if !key.Enabled {
+			s.closeKeyStreams(id)
+		}
 	}
-	_ = s.store.AddAudit(&user.ID, &key.ID, "key_update", key.Name, s.clientIP(r))
+	s.addAudit(&user.ID, &key.ID, "key_update", key.Name, s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"key": toKeyView(key)})
 }
 
@@ -187,7 +208,11 @@ func (s *Server) handleRotateKey(w http.ResponseWriter, r *http.Request) {
 	}
 	key, err := s.store.GetKeyByID(id)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "key not found")
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "key not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "database error")
 		return
 	}
 	if !s.canManageKey(user, key) {
@@ -209,7 +234,8 @@ func (s *Server) handleRotateKey(w http.ResponseWriter, r *http.Request) {
 	}
 	key.KeyPrefix = prefix
 	key.KeyHash = hash
-	_ = s.store.AddAudit(&user.ID, &key.ID, "key_rotate", key.Name, s.clientIP(r))
+	s.closeKeyStreams(id)
+	s.addAudit(&user.ID, &key.ID, "key_rotate", key.Name, s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"key": toKeyView(key), "secret": plain})
 }
 
@@ -237,6 +263,7 @@ func (s *Server) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "database error")
 		return
 	}
-	_ = s.store.AddAudit(&user.ID, &id, "key_delete", key.Name, s.clientIP(r))
+	s.closeKeyStreams(id)
+	s.addAudit(&user.ID, &id, "key_delete", key.Name, s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -17,7 +17,10 @@ type User struct {
 	LastLoginAt  *int64
 }
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound    = errors.New("not found")
+	ErrInvalidRole = errors.New("invalid role")
+)
 
 // CountUsers returns the total number of accounts.
 func (s *Store) CountUsers() (int, error) {
@@ -98,6 +101,16 @@ func (s *Store) GetUserByUsername(username string) (*User, error) {
 		`SELECT id, username, password_hash, role, created_at, last_login_at FROM users WHERE username = ?`, username))
 }
 
+// GetUserRoleByID returns only the current role for hot authorization paths.
+func (s *Store) GetUserRoleByID(id int64) (string, error) {
+	var role string
+	err := s.db.QueryRow(`SELECT role FROM users WHERE id = ?`, id).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return role, err
+}
+
 // GetUserByID looks up an account by id.
 func (s *Store) GetUserByID(id int64) (*User, error) {
 	return scanUser(s.db.QueryRow(
@@ -128,6 +141,42 @@ func (s *Store) ListUsers() ([]*User, error) {
 	return out, rows.Err()
 }
 
+// ListUsersPage returns a bounded page of accounts ordered by id. The admin
+// panel uses it so a large user table cannot be loaded in one response.
+func (s *Store) ListUsersPage(limit int, beforeID int64) ([]*User, error) {
+	if limit <= 0 || limit > 1001 {
+		limit = 1000
+	}
+	inner := `SELECT id, username, role, created_at, last_login_at FROM users`
+	args := []any{}
+	if beforeID > 0 {
+		inner += ` WHERE id < ?`
+		args = append(args, beforeID)
+	}
+	inner += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+	query := `SELECT id, username, role, created_at, last_login_at FROM (` + inner + `) ORDER BY id ASC`
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*User
+	for rows.Next() {
+		var u User
+		var last sql.NullInt64
+		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &u.CreatedAt, &last); err != nil {
+			return nil, err
+		}
+		if last.Valid {
+			v := last.Int64
+			u.LastLoginAt = &v
+		}
+		out = append(out, &u)
+	}
+	return out, rows.Err()
+}
+
 // TouchLastLogin records the last successful login time.
 func (s *Store) TouchLastLogin(id int64) error {
 	_, err := s.db.Exec(`UPDATE users SET last_login_at = ? WHERE id = ?`, time.Now().Unix(), id)
@@ -137,7 +186,10 @@ func (s *Store) TouchLastLogin(id int64) error {
 // UpdateUserAtomic applies role and password changes in one transaction. It
 // returns false without changing anything when the update would demote the
 // last administrator.
-func (s *Store) UpdateUserAtomic(id int64, role, passwordHash *string, clearSessions bool) (bool, error) {
+func (s *Store) UpdateUserAtomic(id int64, role, passwordHash, expectedHash *string, clearSessions bool) (bool, error) {
+	if role != nil && *role != "admin" && *role != "user" {
+		return false, ErrInvalidRole
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
@@ -174,8 +226,20 @@ func (s *Store) UpdateUserAtomic(id int64, role, passwordHash *string, clearSess
 		}
 	}
 	if passwordHash != nil {
-		if _, err := tx.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, *passwordHash, id); err != nil {
+		if expectedHash == nil {
+			return false, ErrCredentialChanged
+		}
+		res, err := tx.Exec(`UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?`,
+			*passwordHash, id, *expectedHash)
+		if err != nil {
 			return false, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		if n == 0 {
+			return false, ErrCredentialChanged
 		}
 		if clearSessions {
 			if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
@@ -185,6 +249,80 @@ func (s *Store) UpdateUserAtomic(id int64, role, passwordHash *string, clearSess
 				return false, err
 			}
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// HasUserRuntimeResiduals reports whether a deleted user still has jobs or
+// session ownership rows that need runtime cleanup. It lets DELETE retry the
+// cleanup after the account row itself is gone.
+func (s *Store) HasUserRuntimeResiduals(id int64) (bool, error) {
+	var count int
+	err := s.db.QueryRow(`SELECT (SELECT COUNT(*) FROM jobs WHERE user_id = ?) +
+		(SELECT COUNT(*) FROM session_owners WHERE user_id = ?)`, id, id).Scan(&count)
+	return count > 0, err
+}
+
+// RevokeUserCredentials removes every panel session and MCP key owned by a
+// user in one transaction. It is used before slow runtime cleanup so an
+// account being deleted cannot keep using old credentials.
+func (s *Store) RevokeUserCredentials(id int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM mcp_keys WHERE user_id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteUserAtomic removes an account and its credentials in one transaction.
+// It refuses to remove the last administrator.
+func (s *Store) DeleteUserAtomic(id int64) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var role string
+	if err := tx.QueryRow(`SELECT role FROM users WHERE id = ?`, id).Scan(&role); err != nil {
+		if err == sql.ErrNoRows {
+			return false, ErrNotFound
+		}
+		return false, err
+	}
+	if role == "admin" {
+		var others int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE role = 'admin' AND id <> ?`, id).Scan(&others); err != nil {
+			return false, err
+		}
+		if others == 0 {
+			return false, nil
+		}
+	}
+	// The conditional DELETE re-checks the last-admin invariant in the same
+	// write statement, so another process cannot demote or delete the final
+	// administrator between the SELECT above and this statement.
+	res, err := tx.Exec(`DELETE FROM users
+		WHERE id = ? AND (role <> 'admin' OR (SELECT COUNT(*) FROM users WHERE role = 'admin' AND id <> ?) > 0)`, id, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if n == 0 {
+		return false, nil
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err

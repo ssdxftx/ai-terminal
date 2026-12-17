@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/cookiejar"
@@ -26,6 +28,8 @@ type testEnv struct {
 	client *http.Client
 	store  *db.Store
 	mgr    *sandbox.Manager
+	mcpSrv *mcp.Server
+	api    *Server
 	cfg    *config.Config
 	csrf   string
 }
@@ -60,7 +64,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	api := New(cfg, store, mgr, mcpSrv)
 	srv := httptest.NewServer(api.Handler())
 	jar, _ := cookiejar.New(nil)
-	env := &testEnv{srv: srv, client: &http.Client{Jar: jar}, store: store, mgr: mgr, cfg: cfg}
+	env := &testEnv{srv: srv, client: &http.Client{Jar: jar}, store: store, mgr: mgr, mcpSrv: mcpSrv, api: api, cfg: cfg}
 	// Load the SPA once so the CSRF cookie is issued, then remember it.
 	if resp, err := env.client.Get(srv.URL + "/"); err == nil {
 		resp.Body.Close()
@@ -74,6 +78,9 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 	t.Cleanup(func() {
 		srv.Close()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = mcpSrv.Shutdown(shutdownCtx)
+		cancel()
 		mgr.Close()
 		store.Close()
 	})
@@ -435,6 +442,45 @@ func TestAdminResetPassword(t *testing.T) {
 	env.do(t, "POST", "/api/logout", nil, nil)
 	if resp := env.do(t, "POST", "/api/login", map[string]string{"username": "bob", "password": "resetpass123"}, nil); resp.StatusCode != http.StatusOK {
 		t.Fatalf("bob login with reset password = %d", resp.StatusCode)
+	}
+}
+
+func TestAdminCannotResetOwnPasswordViaUsers(t *testing.T) {
+	env := newTestEnv(t)
+	env.do(t, "POST", "/api/register", map[string]string{"username": "admin", "password": "password123"}, nil)
+	admin, err := env.store.GetUserByUsername("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := env.do(t, "PATCH", fmt.Sprintf("/api/users/%d", admin.ID), map[string]string{"password": "newpassword123"}, nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("self password reset status = %d, want 400", resp.StatusCode)
+	}
+	if resp := env.do(t, "GET", "/api/me", nil, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("session should remain valid, got %d", resp.StatusCode)
+	}
+}
+
+func TestAdminDeleteUserRevokesAccount(t *testing.T) {
+	env := newTestEnv(t)
+	env.do(t, "POST", "/api/register", map[string]string{"username": "admin", "password": "password123"}, nil)
+	env.do(t, "POST", "/api/register", map[string]string{"username": "bob", "password": "password123"}, nil)
+	bob, err := env.store.GetUserByUsername("bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp := env.do(t, "POST", "/api/login", map[string]string{"username": "admin", "password": "password123"}, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin login = %d", resp.StatusCode)
+	}
+	if resp := env.do(t, "DELETE", fmt.Sprintf("/api/users/%d", bob.ID), nil, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete status = %d", resp.StatusCode)
+	}
+	if _, err := env.store.GetUserByUsername("bob"); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("bob still exists: %v", err)
+	}
+	env.do(t, "POST", "/api/logout", nil, nil)
+	if resp := env.do(t, "POST", "/api/login", map[string]string{"username": "bob", "password": "password123"}, nil); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("deleted user login = %d", resp.StatusCode)
 	}
 }
 

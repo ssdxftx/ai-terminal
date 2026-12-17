@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"os/user"
@@ -43,6 +44,7 @@ var (
 	ErrDockerUnavailable = errors.New("docker is not available")
 	ErrImageMissing      = errors.New("sandbox image not found; build it with deploy/install.sh")
 	ErrSandboxNotRunning = errors.New("sandbox is not running")
+	ErrUserLifecycle     = errors.New("account credentials are being changed; retry shortly")
 )
 
 // Status is a snapshot of sandbox state for the panel.
@@ -72,18 +74,23 @@ type Manager struct {
 	mu                     sync.Mutex
 	dockerMu               sync.Mutex
 	dockerRetryAt          time.Time
-	jobQuotaMu             sync.Mutex
 	jobStorageMu           sync.Mutex
 	jobStorage             map[string]int64
 	jobStorageOwner        map[string]int64
 	jobStorageUserReserved map[int64]int64
-	jobStorageReserved     int64
+	jobScanMu              sync.Mutex
+	jobScanSem             chan struct{}
+	jobScanCache           map[string]jobScanCacheEntry
+	jobPIDCache            map[string]jobScanCacheEntry
 	archiveMu              sync.Mutex
 	archiveReserved        int64
 	archiveActive          int
 	ensureMu               sync.Mutex
 	adminOpMu              sync.Mutex
-	lifecycle              sync.RWMutex
+	lifecycle              lifecycleLock
+	activeOpsMu            sync.Mutex
+	activeOps              map[uint64]context.CancelFunc
+	nextOpID               uint64
 	secretMu               sync.Mutex
 	secretValue            string
 	secretAt               time.Time
@@ -93,6 +100,7 @@ type Manager struct {
 	accessMaxTTL           time.Duration
 	accessAt               time.Time
 	accessValid            bool
+	accessGen              uint64
 	networkMode            string
 	lastUsed               time.Time
 	lastPersisted          time.Time
@@ -116,7 +124,9 @@ type Manager struct {
 	localCPUTime  time.Time
 	localDirsMu   sync.Mutex
 	localDirsDone bool
-	localDirsErr  error
+
+	userLifecycleMu sync.Mutex
+	userLifecycle   map[int64]*userLifecycleGate
 
 	quotaScanMu   sync.Mutex
 	quotaMu       sync.Mutex
@@ -125,11 +135,36 @@ type Manager struct {
 	quotaValid    bool
 	quotaReserved int64
 
-	workspaceReady atomic.Bool
-	runtimeReady   atomic.Bool
-	imageMu        sync.Mutex
-	imageChecked   time.Time
-	imageOK        bool
+	jobOpLocks     [64]sync.Mutex
+	writePathLocks [64]sync.Mutex
+
+	sessionQuotaMu    sync.Mutex
+	sessionQuotaUsed  int64
+	sessionQuotaAt    time.Time
+	sessionQuotaValid bool
+	writeTempsMu      sync.Mutex
+	writeTemps        map[string]struct{}
+
+	runtimeReady atomic.Bool
+	runtimeMu    sync.Mutex
+	imageMu      sync.Mutex
+	imageChecked time.Time
+	imageOK      bool
+
+	bgWG sync.WaitGroup
+}
+
+type userLifecycleGate struct {
+	rw      sync.RWMutex
+	count   int
+	readers int
+	barrier chan struct{}
+}
+
+type jobScanCacheEntry struct {
+	alive bool
+	err   error
+	at    time.Time
 }
 
 const (
@@ -237,6 +272,117 @@ func (m *Manager) configureLocalRunner() {
 	}
 }
 
+// BeginUserLifecycle blocks new runtime sessions and jobs for a user while
+// credentials or the account are being rotated or deleted. The returned
+// function releases the block and is safe to call more than once.
+func (m *Manager) userGateLocked(userID int64) *userLifecycleGate {
+	if m.userLifecycle == nil {
+		m.userLifecycle = make(map[int64]*userLifecycleGate)
+	}
+	g := m.userLifecycle[userID]
+	if g == nil {
+		g = &userLifecycleGate{}
+		m.userLifecycle[userID] = g
+	}
+	return g
+}
+
+func (m *Manager) BeginUserLifecycle(userID int64) func() {
+	if userID <= 0 {
+		return func() {}
+	}
+	m.userLifecycleMu.Lock()
+	g := m.userGateLocked(userID)
+	first := g.count == 0
+	if first {
+		g.barrier = make(chan struct{})
+	}
+	g.count++
+	barrier := g.barrier
+	m.userLifecycleMu.Unlock()
+	if first {
+		// Hold the write side until the cleanup performed by the caller is
+		// complete. Existing session creation / job starts hold the read side
+		// from their checks through resource publication.
+		g.rw.Lock()
+		close(barrier)
+	} else {
+		// Every concurrent caller must wait for the same drain barrier before
+		// running its cleanup, otherwise the second caller could proceed while
+		// older readers are still publishing resources.
+		<-barrier
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.userLifecycleMu.Lock()
+			if g.count > 1 {
+				g.count--
+				m.userLifecycleMu.Unlock()
+				return
+			}
+			g.count = 0
+			if g.readers == 0 && m.userLifecycle[userID] == g {
+				delete(m.userLifecycle, userID)
+			}
+			m.userLifecycleMu.Unlock()
+			g.rw.Unlock()
+		})
+	}
+}
+
+// BeginUserOperation acquires the per-user read side for an operation that
+// must not overlap a credential/account lifecycle window. The caller must call
+// the returned release function.
+func (m *Manager) BeginUserOperation(userID int64) (func(), error) {
+	return m.beginUserOperation(userID)
+}
+
+// beginUserOperation acquires the per-user read side for session creation or
+// a background job launch. It returns ErrUserLifecycle while BeginUserLifecycle
+// holds the write side, and blocks new lifecycle transitions until the
+// operation finishes publication.
+func (m *Manager) beginUserOperation(userID int64) (func(), error) {
+	if userID <= 0 {
+		return func() {}, nil
+	}
+	m.userLifecycleMu.Lock()
+	g := m.userGateLocked(userID)
+	if g.count > 0 {
+		m.userLifecycleMu.Unlock()
+		return nil, ErrUserLifecycle
+	}
+	g.readers++
+	g.rw.RLock()
+	m.userLifecycleMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.userLifecycleMu.Lock()
+			if g.readers > 0 {
+				g.readers--
+			}
+			if g.readers == 0 && g.count == 0 && m.userLifecycle[userID] == g {
+				delete(m.userLifecycle, userID)
+			}
+			m.userLifecycleMu.Unlock()
+			g.rw.RUnlock()
+		})
+	}, nil
+}
+
+// UserLifecycleBlocked reports whether the user is in a credential/account
+// rotation window.
+func (m *Manager) UserLifecycleBlocked(userID int64) bool {
+	if userID <= 0 {
+		return false
+	}
+	m.userLifecycleMu.Lock()
+	defer m.userLifecycleMu.Unlock()
+	g := m.userLifecycle[userID]
+	return g != nil && g.count > 0
+}
+
 // LocalDropsPrivileges reports whether local commands run under a separate UID.
 func (m *Manager) LocalDropsPrivileges() bool { return len(m.localRunner) > 0 }
 
@@ -317,7 +463,10 @@ func (m *Manager) ensureDocker(ctx context.Context) error {
 		m.dockerRetryAt = time.Now().Add(5 * time.Second)
 		return fmt.Errorf("%w: %v", ErrDockerUnavailable, err)
 	}
-	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// Reconnection must not inherit a request context that may already be
+	// canceled; otherwise one client disconnect would poison the shared
+	// dockerRetryAt cache for every other caller.
+	pingCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, err := cli.Ping(pingCtx); err != nil {
 		_ = cli.Close()
@@ -349,6 +498,22 @@ func (m *Manager) Close() error {
 		return cli.Close()
 	}
 	return nil
+}
+
+// WaitBackground waits for the manager's maintenance goroutines to observe
+// context cancellation. It lets main close the database after they stop.
+func (m *Manager) WaitBackground(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		m.bgWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Available reports whether the selected runtime is usable.
@@ -458,6 +623,7 @@ func (m *Manager) wipeRuntime(ctx context.Context) error {
 		return err
 	}
 	defer root.Close()
+	known := map[string]struct{}{"jobs": {}, "sessions": {}, "transfers": {}, "tmp": {}}
 	for _, name := range []string{"jobs", "sessions", "transfers", "tmp"} {
 		if err := removeAllContext(ctx, root, name); err != nil {
 			return err
@@ -469,7 +635,36 @@ func (m *Manager) wipeRuntime(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dir, err := root.Open(".")
+		if err != nil {
+			return err
+		}
+		entries, readErr := dir.ReadDir(256)
+		closeErr := dir.Close()
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return readErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		removed := 0
+		for _, entry := range entries {
+			if _, ok := known[entry.Name()]; ok {
+				continue
+			}
+			if err := removeAllContext(ctx, root, entry.Name()); err != nil {
+				return err
+			}
+			removed++
+		}
+		if removed == 0 {
+			return nil
+		}
+	}
 }
 
 // Ensure makes sure the sandbox container exists and is running. It records
@@ -496,7 +691,6 @@ func (m *Manager) ensure(ctx context.Context, touch bool) (*db.SandboxMeta, erro
 	if err := m.ensureWorkspaceDir(); err != nil {
 		return nil, err
 	}
-	m.workspaceReady.Store(true)
 	if err := m.ensureRuntimeDirs(); err != nil {
 		return nil, err
 	}
@@ -527,7 +721,7 @@ func (m *Manager) ensure(ctx context.Context, touch bool) (*db.SandboxMeta, erro
 					return nil, ErrSandboxNotRunning
 				}
 				// An older container may lack the private runtime mount.
-				_ = m.docker().ContainerRemove(ctx, meta.ContainerID, container.RemoveOptions{Force: true})
+				_ = m.docker().ContainerRemove(ctx, meta.ContainerID, container.RemoveOptions{Force: true, RemoveVolumes: true})
 			} else if insp.State != nil && insp.State.Running {
 				return m.markRunning(meta, touch), nil
 			} else if !touch {
@@ -598,36 +792,62 @@ func (m *Manager) checkContainerWorkspaceMounts(ctx context.Context, containerID
 	if code != 0 {
 		return fmt.Errorf("inspect sandbox mounts: exit %d", code)
 	}
-	if nested := nestedMountTargets([]byte(out), "/workspace"); len(nested) > 0 {
-		return fmt.Errorf("sandbox workspace contains nested mounts: %s", strings.Join(nested, ", "))
+	if int64(len(out)) >= m.cfg.MaxOutputBytes {
+		return errors.New("inspect sandbox mounts: mountinfo output truncated")
+	}
+	for _, target := range []string{"/workspace", runtimeContainerDir + "/jobs", runtimeContainerDir + "/sessions"} {
+		if nested := nestedMountTargets([]byte(out), target); len(nested) > 0 {
+			return fmt.Errorf("sandbox mount %s contains nested mounts: %s", target, strings.Join(nested, ", "))
+		}
+	}
+	return nil
+}
+
+func (m *Manager) containerMountsError(insp *container.InspectResponse) error {
+	if insp == nil {
+		return errors.New("sandbox container inspect returned no data")
+	}
+	wantWorkspace := canonicalMountPath(m.cfg.SandboxWorkspace)
+	wantRuntime := canonicalMountPath(m.runtimeRootDir())
+	want := map[string]string{
+		"/workspace":                      wantWorkspace,
+		runtimeContainerDir + "/jobs":     filepath.Join(wantRuntime, "jobs"),
+		runtimeContainerDir + "/sessions": filepath.Join(wantRuntime, "sessions"),
+	}
+	seen := make(map[string]bool)
+	for _, mp := range insp.Mounts {
+		if mp.Destination == "/tmp" {
+			if string(mp.Type) == "tmpfs" && mp.RW && !seen["/tmp"] {
+				seen["/tmp"] = true
+				continue
+			}
+			return fmt.Errorf("sandbox has unexpected mount at /tmp (%s)", mp.Type)
+		}
+		source, ok := want[mp.Destination]
+		if !ok {
+			return fmt.Errorf("sandbox has unexpected mount at %s", mp.Destination)
+		}
+		if seen[mp.Destination] {
+			return fmt.Errorf("sandbox has duplicate mount at %s", mp.Destination)
+		}
+		if string(mp.Type) != "bind" || !mp.RW {
+			return fmt.Errorf("sandbox mount %s must be a writable bind mount", mp.Destination)
+		}
+		if canonicalMountPath(mp.Source) != source {
+			return fmt.Errorf("sandbox mount %s has unexpected source", mp.Destination)
+		}
+		seen[mp.Destination] = true
+	}
+	for dest := range want {
+		if !seen[dest] {
+			return fmt.Errorf("sandbox is missing required mount %s", dest)
+		}
 	}
 	return nil
 }
 
 func (m *Manager) hasRequiredMounts(insp *container.InspectResponse) bool {
-	if insp == nil {
-		return false
-	}
-	wantWorkspace := canonicalMountPath(m.cfg.SandboxWorkspace)
-	wantRuntime := canonicalMountPath(m.runtimeRootDir())
-	wantTransfers := filepath.Join(wantRuntime, "transfers")
-	workspaceOK := false
-	runtimeOK := false
-	transfersOK := false
-	for _, mount := range insp.Mounts {
-		source := canonicalMountPath(mount.Source)
-		switch mount.Destination {
-		case "/workspace":
-			workspaceOK = source == wantWorkspace && mount.RW
-		case runtimeContainerDir:
-			runtimeOK = source == wantRuntime && mount.RW
-		case runtimeContainerDir + "/transfers":
-			// Older containers only had the writable runtime root. Recreate
-			// them so generated archives stay read-only inside the sandbox.
-			transfersOK = source == wantTransfers && !mount.RW
-		}
-	}
-	return workspaceOK && runtimeOK && transfersOK
+	return m.containerMountsError(insp) == nil
 }
 
 func (m *Manager) ensureImage(ctx context.Context) error {
@@ -660,13 +880,30 @@ func (m *Manager) createLockedNamed(ctx context.Context, network, name string, r
 	if network != "bridge" && network != "none" {
 		network = "none"
 	}
+	initProcess := true
 	hostCfg := &container.HostConfig{
+		// Docker's init reaps orphaned grandchildren. Without it the image's
+		// sleep infinity PID 1 never waits, so double-forked processes become
+		// permanent zombies until the PID limit is exhausted.
+		Init: &initProcess,
 		Binds: []string{
 			fmt.Sprintf("%s:/workspace", m.cfg.SandboxWorkspace),
-			fmt.Sprintf("%s:%s", m.runtimeRootDir(), runtimeContainerDir),
-			fmt.Sprintf("%s:%s:ro", filepath.Join(m.runtimeRootDir(), "transfers"), runtimeContainerDir+"/transfers"),
+			// Only the two writable runtime subdirectories are mounted. The
+			// runtime root, transfers and tmp remain outside the sandbox so a
+			// command cannot fill unbudgeted host paths or leave files that
+			// reset does not know about.
+			fmt.Sprintf("%s:%s/jobs", filepath.Join(m.runtimeRootDir(), "jobs"), runtimeContainerDir),
+			fmt.Sprintf("%s:%s/sessions", filepath.Join(m.runtimeRootDir(), "sessions"), runtimeContainerDir),
 		},
 		NetworkMode: container.NetworkMode(network),
+		// Keep the writable surface inside the host-managed bind mounts and a
+		// bounded memory-backed /tmp. Without this, commands can fill the
+		// Docker data directory through the container rootfs even though the
+		// application only accounts for workspace usage.
+		ReadonlyRootfs: true,
+		Tmpfs: map[string]string{
+			"/tmp": "rw,nosuid,nodev,size=256m",
+		},
 		CapDrop: []string{
 			"ALL",
 		},
@@ -676,7 +913,7 @@ func (m *Manager) createLockedNamed(ctx context.Context, network, name string, r
 		// Docker; production deployments must use userns-remap/rootless
 		// Docker or a nosuid mount for the data directory.
 		CapAdd: []string{
-			"CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID", "SETPCAP",
+			"CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID",
 			"NET_BIND_SERVICE", "SYS_CHROOT",
 		},
 		SecurityOpt: []string{"no-new-privileges"},
@@ -699,8 +936,11 @@ func (m *Manager) createLockedNamed(ctx context.Context, network, name string, r
 		Image:      m.cfg.SandboxImage,
 		Cmd:        []string{"sleep", "infinity"},
 		WorkingDir: "/workspace",
-		Env:        []string{"HOME=/root", "TERM=xterm-256color"},
+		Env:        []string{"HOME=/tmp", "TMPDIR=/tmp", "TERM=xterm-256color"},
 		Labels:     map[string]string{managedLabel: "true", instanceLabel: m.instanceID},
+		// Do not inherit VOLUME declarations from a custom image. The exact
+		// Inspect check below rejects any extra mount that Docker still adds.
+		Volumes: map[string]struct{}{},
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -722,14 +962,47 @@ func (m *Manager) createLockedNamed(ctx context.Context, network, name string, r
 		}
 	}
 	if err := m.docker().ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), resp.ID, container.RemoveOptions{Force: true})
+		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), resp.ID, container.RemoveOptions{Force: true, RemoveVolumes: true})
 		return "", fmt.Errorf("start container: %w", err)
 	}
+	if insp, err := m.docker().ContainerInspect(ctx, resp.ID); err != nil {
+		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), resp.ID, container.RemoveOptions{Force: true, RemoveVolumes: true})
+		return "", fmt.Errorf("inspect new container: %w", err)
+	} else if err := m.containerMountsError(&insp); err != nil {
+		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), resp.ID, container.RemoveOptions{Force: true, RemoveVolumes: true})
+		return "", err
+	}
 	if err := m.checkContainerWorkspaceMounts(ctx, resp.ID); err != nil {
-		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), resp.ID, container.RemoveOptions{Force: true})
+		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), resp.ID, container.RemoveOptions{Force: true, RemoveVolumes: true})
+		return "", err
+	}
+	if err := m.checkContainerPrerequisites(ctx, resp.ID); err != nil {
+		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), resp.ID, container.RemoveOptions{Force: true, RemoveVolumes: true})
 		return "", err
 	}
 	return resp.ID, nil
+}
+
+func (m *Manager) checkContainerPrerequisites(ctx context.Context, containerID string) error {
+	if m.isLocal() {
+		return nil
+	}
+	probe := "import ctypes, os, sys\n" + pythonSupervisorHardening + `
+if not _hardening_prepare():
+    sys.stderr.write("sandbox supervisor hardening is unavailable\n")
+    sys.exit(111)
+`
+	script := "command -v python3 >/dev/null 2>&1 || { echo 'python3 is required by the sandbox image' >&2; exit 127; }; python3 -c " + shellQuote(probe)
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	out, code, err := m.execRaw(checkCtx, containerID, []string{"sh", "-c", script})
+	if err != nil {
+		return fmt.Errorf("verify sandbox runtime prerequisites: %w", err)
+	}
+	if code != 0 {
+		return fmt.Errorf("verify sandbox runtime prerequisites (exit %d): %s", code, strings.TrimSpace(out))
+	}
+	return nil
 }
 
 func (m *Manager) removeByName(ctx context.Context) error {
@@ -745,7 +1018,7 @@ func (m *Manager) removeByName(ctx context.Context) error {
 		return err
 	}
 	for _, c := range list {
-		_ = m.docker().ContainerRemove(ctx, c.ID, container.RemoveOptions{Force: true})
+		_ = m.docker().ContainerRemove(ctx, c.ID, container.RemoveOptions{Force: true, RemoveVolumes: true})
 	}
 	// Refuse to delete an unmanaged container that happens to use our name.
 	all, err := m.docker().ContainerList(ctx, container.ListOptions{All: true})
@@ -786,7 +1059,7 @@ func (m *Manager) containerByName(ctx context.Context, name string) (*container.
 	return nil, nil
 }
 
-func (m *Manager) removeManagedExcept(ctx context.Context, keepID string) {
+func (m *Manager) removeManagedExcept(ctx context.Context, keepID string) error {
 	args := []filters.KeyValuePair{filters.Arg("label", managedLabel+"=true")}
 	if m.instanceID != "" {
 		args = append(args, filters.Arg("label", instanceLabel+"="+m.instanceID))
@@ -796,14 +1069,21 @@ func (m *Manager) removeManagedExcept(ctx context.Context, keepID string) {
 		Filters: filters.NewArgs(args...),
 	})
 	if err != nil {
-		return
+		return err
 	}
+	var errs []error
 	for _, c := range list {
 		if c.ID == keepID || c.ID == "" {
 			continue
 		}
-		_ = m.docker().ContainerRemove(ctx, c.ID, container.RemoveOptions{Force: true})
+		if err := m.docker().ContainerRemove(ctx, c.ID, container.RemoveOptions{Force: true, RemoveVolumes: true}); err != nil && !errdefs.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("remove managed container %s: %w", c.ID, err))
+		}
 	}
+	if len(errs) == 0 {
+		return nil
+	}
+	return errors.Join(errs...)
 }
 
 // Status returns the current sandbox status.
@@ -841,7 +1121,13 @@ func (m *Manager) Status(ctx context.Context) Status {
 	}
 	insp, err := m.docker().ContainerInspect(ctx, meta.ContainerID)
 	if err != nil {
-		st.State = "absent"
+		if errdefs.IsNotFound(err) {
+			st.State = "absent"
+			return st
+		}
+		st.State = "degraded"
+		st.Running = false
+		st.DockerError = err.Error()
 		return st
 	}
 	if insp.State != nil {
@@ -874,7 +1160,12 @@ func (m *Manager) Reset(ctx context.Context, wipe bool) error {
 	if err := m.ensureRuntimeDirs(); err != nil {
 		return err
 	}
-	m.lifecycle.Lock()
+	if _, ok := ctx.Deadline(); ok {
+		m.cancelLifecycleOperations()
+	}
+	if err := m.lifecycle.LockContext(ctx); err != nil {
+		return fmt.Errorf("acquire sandbox reset lock: %w", err)
+	}
 	defer m.lifecycle.Unlock()
 	m.mu.Lock()
 	network := m.networkMode
@@ -891,8 +1182,12 @@ func (m *Manager) Reset(ctx context.Context, wipe bool) error {
 	if err != nil {
 		return err
 	}
-	removeNew := func() {
-		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), newID, container.RemoveOptions{Force: true})
+	removeNew := func() error {
+		err := m.docker().ContainerRemove(context.WithoutCancel(ctx), newID, container.RemoveOptions{Force: true, RemoveVolumes: true})
+		if err != nil && !errdefs.IsNotFound(err) {
+			return fmt.Errorf("remove replacement container %s: %w", newID, err)
+		}
+		return nil
 	}
 
 	// The canonical name belongs to the old container. Refuse to replace an
@@ -900,36 +1195,33 @@ func (m *Manager) Reset(ctx context.Context, wipe bool) error {
 	// can take its name without ever leaving the service without a container.
 	oldCanonical, err := m.containerByName(ctx, canonical)
 	if err != nil {
-		removeNew()
-		return err
+		return errors.Join(err, removeNew())
 	}
 	if oldCanonical != nil && !m.managedContainer(*oldCanonical) {
-		removeNew()
-		return fmt.Errorf("container name %s is used by another container %s; remove it manually", canonical, oldCanonical.ID)
+		return errors.Join(fmt.Errorf("container name %s is used by another container %s; remove it manually", canonical, oldCanonical.ID), removeNew())
 	}
 	oldTemporary := ""
 	if oldCanonical != nil && oldCanonical.ID != newID {
 		oldTemporary = canonical + "-old-" + suffix
 		if err := m.docker().ContainerRename(ctx, oldCanonical.ID, oldTemporary); err != nil {
-			removeNew()
-			return fmt.Errorf("move old container aside: %w", err)
+			return errors.Join(fmt.Errorf("move old container aside: %w", err), removeNew())
 		}
 	}
 	if err := m.docker().ContainerRename(ctx, newID, canonical); err != nil {
+		var rollbackErrs []error
 		if oldTemporary != "" && oldCanonical != nil {
-			_ = m.docker().ContainerRename(context.WithoutCancel(ctx), oldCanonical.ID, canonical)
+			rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			if rerr := m.docker().ContainerRename(rollbackCtx, oldCanonical.ID, canonical); rerr != nil {
+				rollbackErrs = append(rollbackErrs, fmt.Errorf("restore previous container name: %w", rerr))
+			}
+			rollbackCancel()
 		}
-		removeNew()
-		return fmt.Errorf("rename replacement container: %w", err)
+		if rerr := removeNew(); rerr != nil {
+			rollbackErrs = append(rollbackErrs, rerr)
+		}
+		rollbackErrs = append([]error{fmt.Errorf("rename replacement container: %w", err)}, rollbackErrs...)
+		return errors.Join(rollbackErrs...)
 	}
-
-	if oldCanonical != nil && oldCanonical.ID != newID {
-		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), oldCanonical.ID, container.RemoveOptions{Force: true})
-	}
-	if oldMeta != nil && oldMeta.ContainerID != "" && oldMeta.ContainerID != newID {
-		_ = m.docker().ContainerRemove(context.WithoutCancel(ctx), oldMeta.ContainerID, container.RemoveOptions{Force: true})
-	}
-	m.removeManagedExcept(ctx, newID)
 
 	now := time.Now().Unix()
 	m.mu.Lock()
@@ -939,26 +1231,75 @@ func (m *Manager) Reset(ctx context.Context, wipe bool) error {
 		ID: DefaultID, Image: m.cfg.SandboxImage, NetworkMode: network,
 		ContainerID: newID, Status: "running", CreatedAt: now, LastUsedAt: now,
 	}
+	// Commit the new canonical container before deleting the old one. If the
+	// database write fails, the old container is still untouched and can be
+	// renamed back into place.
 	if err := m.store.UpsertSandbox(meta); err != nil {
-		return err
+		var rollbackErrs []error
+		rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		if rerr := m.docker().ContainerRemove(rollbackCtx, newID, container.RemoveOptions{Force: true, RemoveVolumes: true}); rerr != nil && !errdefs.IsNotFound(rerr) {
+			rollbackErrs = append(rollbackErrs, fmt.Errorf("remove replacement container: %w", rerr))
+		}
+		if oldTemporary != "" && oldCanonical != nil {
+			if rerr := m.docker().ContainerRename(rollbackCtx, oldCanonical.ID, canonical); rerr != nil {
+				rollbackErrs = append(rollbackErrs, fmt.Errorf("restore previous container name: %w", rerr))
+			}
+		}
+		rollbackCancel()
+		rollbackErrs = append([]error{fmt.Errorf("persist replacement sandbox: %w", err)}, rollbackErrs...)
+		return errors.Join(rollbackErrs...)
+	}
+
+	var removeErrs []error
+	removedIDs := map[string]bool{newID: true}
+	for _, oldID := range []string{func() string {
+		if oldCanonical != nil {
+			return oldCanonical.ID
+		}
+		return ""
+	}(), func() string {
+		if oldMeta != nil {
+			return oldMeta.ContainerID
+		}
+		return ""
+	}()} {
+		if oldID == "" || removedIDs[oldID] {
+			continue
+		}
+		removedIDs[oldID] = true
+		if err := m.docker().ContainerRemove(context.WithoutCancel(ctx), oldID, container.RemoveOptions{Force: true, RemoveVolumes: true}); err != nil && !errdefs.IsNotFound(err) {
+			removeErrs = append(removeErrs, fmt.Errorf("remove previous container %s: %w", oldID, err))
+		}
+	}
+	if err := m.removeManagedExcept(ctx, newID); err != nil {
+		removeErrs = append(removeErrs, err)
 	}
 	if err := m.resetRuntimeState(ctx); err != nil {
-		return err
+		removeErrs = append(removeErrs, err)
+		return errors.Join(removeErrs...)
 	}
 	if err := m.resetTransfers(ctx); err != nil {
-		return err
+		removeErrs = append(removeErrs, err)
+		return errors.Join(removeErrs...)
 	}
 	if wipe {
 		if err := m.ensureWorkspaceDir(); err != nil {
-			return err
+			removeErrs = append(removeErrs, err)
+			return errors.Join(removeErrs...)
 		}
 		if err := wipeWorkspace(ctx, m.cfg.SandboxWorkspace); err != nil {
-			return err
+			removeErrs = append(removeErrs, err)
+			return errors.Join(removeErrs...)
 		}
 		if err := m.wipeRuntime(ctx); err != nil {
-			return err
+			removeErrs = append(removeErrs, err)
+			return errors.Join(removeErrs...)
 		}
 		m.invalidateWorkspaceUsage()
+	}
+	if len(removeErrs) > 0 {
+		slog.Warn("sandbox reset completed with cleanup errors", "err", errors.Join(removeErrs...))
+		return errors.Join(removeErrs...)
 	}
 	return nil
 }
@@ -1003,6 +1344,7 @@ func (m *Manager) resetRuntimeState(ctx context.Context) error {
 		}
 	}
 	m.resetJobStorage()
+	m.invalidateSessionQuota()
 	return nil
 }
 
@@ -1020,7 +1362,17 @@ func (m *Manager) resetTransfers(ctx context.Context) error {
 	if err := root.MkdirAll("transfers", m.runtimeSubdirPerm("transfers")); err != nil {
 		return err
 	}
-	return m.prepareRuntimeSubdir(root, "transfers", m.runtimeSubdirPerm("transfers"))
+	if err := m.prepareRuntimeSubdir(root, "transfers", m.runtimeSubdirPerm("transfers")); err != nil {
+		return err
+	}
+	// The transfer directory also holds generated archives. Reset their
+	// accounting to match the now-empty directory.
+	m.archiveMu.Lock()
+	if m.archiveActive == 0 {
+		m.archiveReserved = 0
+	}
+	m.archiveMu.Unlock()
+	return nil
 }
 
 // ApplyNetwork changes the in-memory network mode and recreates the container.
@@ -1061,8 +1413,13 @@ func (m *Manager) ApplyNetwork(ctx context.Context, mode string) error {
 		return err
 	}
 	if err := m.Reset(ctx, false); err != nil {
+		// Reset may have replaced the container before a later step failed.
+		// Inspect the actual state instead of blindly restoring the old mode.
+		matched, inspectErr := m.networkMatches(ctx, mode)
 		m.mu.Lock()
-		m.networkMode = previous
+		if inspectErr != nil || !matched {
+			m.networkMode = previous
+		}
 		m.mu.Unlock()
 		return err
 	}
@@ -1120,7 +1477,7 @@ func (m *Manager) SetNetwork(ctx context.Context, mode string) error {
 		return err
 	}
 	if err := m.store.SetSetting(networkSetting, mode); err != nil {
-		rollbackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		rollbackCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		_ = m.ApplyNetwork(rollbackCtx, previous)
 		cancel()
 		return err
@@ -1138,7 +1495,7 @@ func wipeWorkspace(ctx context.Context, dir string) error {
 	if err != nil {
 		return err
 	}
-	mounts, err := mountPointsChecked()
+	mounts, err := mountPointsFresh()
 	if err != nil {
 		return fmt.Errorf("read mount table: %w", err)
 	}
@@ -1217,7 +1574,9 @@ func (m *Manager) StartIdleReaper(ctx context.Context) {
 		interval = 5 * time.Minute
 	}
 	ticker := time.NewTicker(interval)
+	m.bgWG.Add(1)
 	go func() {
+		defer m.bgWG.Done()
 		defer ticker.Stop()
 		for {
 			select {
@@ -1236,7 +1595,9 @@ func (m *Manager) reapIdle(ctx context.Context, timeout time.Duration) {
 	}
 	// The reaper takes the exclusive lifecycle lock so it cannot race a
 	// concurrent Ensure that is recreating the container.
-	m.lifecycle.Lock()
+	if err := m.lifecycle.LockContext(ctx); err != nil {
+		return
+	}
 	defer m.lifecycle.Unlock()
 
 	m.mu.Lock()
@@ -1307,6 +1668,13 @@ func (m *Manager) ImageExists(ctx context.Context) bool {
 	}
 	m.imageMu.Unlock()
 	_, _, err := m.docker().ImageInspectWithRaw(ctx, m.cfg.SandboxImage)
+	if err != nil && (ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		// A canceled request says nothing about whether the image exists.
+		return false
+	}
+	if err != nil && !errdefs.IsNotFound(err) {
+		return false
+	}
 	ok := err == nil
 	m.imageMu.Lock()
 	m.imageOK = ok

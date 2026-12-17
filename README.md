@@ -11,7 +11,7 @@
 - 同一密钥支持 Streamable HTTP、旧版 HTTP+SSE 与无会话 JSON-RPC 三种 MCP 传输
 - 每个密钥独立能力位：执行、后台任务、读写删文件、上传下载、查看与重置沙箱
 - 持久会话 `exec`、后台长任务、目录打包下载、静态站点预览、运行代码与容器指标
-- 首个注册用户自动成为管理员；SQLite 只保存密钥哈希
+- 首个注册管理员需要初始化令牌并成为管理员；SQLite 只保存密钥哈希
 - 登录限流、CSRF 防护、密码管理、审计日志与临时访问策略
 - 响应式面板，适配手机与桌面，深色与浅色主题
 
@@ -60,6 +60,8 @@ echo "$GH_TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
 
 单镜像默认使用 `local` 沙箱运行时，不需要 Docker socket，一个端口和一个持久化目录即可运行。
 
+> 安全提示：发布镜像默认以 root 启动控制进程，local 模式依赖容器边界、`--read-only`、`--cap-drop`、`no-new-privileges` 和独立 `sandbox` 用户。省略下面的加固参数会显著削弱隔离；生产部署请直接复用该命令或 `deploy/docker-compose.yml` 的安全模板。
+
 ```bash
 docker run -d --name ai-terminal \
   --restart unless-stopped \
@@ -89,12 +91,14 @@ docker run -d --name ai-terminal \
 - 无法把命令切换到独立网络命名空间；`AT_SANDBOX_NETWORK` 在 local 模式下固定为 `bridge`，网络隔离请使用 Docker 模式。
 - 每条 local 命令会尝试创建临时 cgroup 以清理 `setsid`/双 fork 子进程；内存、CPU、PID 上限仍由托管平台的容器配额决定，`AT_SANDBOX_MEMORY`、`AT_SANDBOX_CPUS`、`AT_SANDBOX_PIDS` 在 local 模式下仅用于展示，空闲回收也不适用。
 - 拥有 `exec` 权限的密钥可以读取工作区、运行时目录和同容器内 `sandbox` 用户可见的文件，也可以终止其他 `sandbox` 进程。默认镜像通过独立控制 UID 保护数据库和服务环境；平台强制非 root 时这层保护失效。只把服务暴露给可信用户。
-- local 模式不应挂载 Docker socket。只要检测到 `/var/run/docker.sock` 或 `/run/docker.sock`，服务就会拒绝启动；控制进程本身不需要该 socket。
+- local 模式不应挂载 Docker socket。启动时会检查常见的 Docker、Podman、containerd、CRI-O socket 路径、`DOCKER_HOST`/`CONTAINER_HOST`、`XDG_RUNTIME_DIR` 以及控制进程和 sandbox 用户的 `/run/user/<uid>`；发现任一 socket 都会拒绝启动。控制进程本身不需要该 socket。
 - 需要强多租户隔离或逐沙箱资源限制时使用 Docker 模式、rootless Docker 或每用户独立实例。
 
 ## 快速开始（Docker 沙箱模式）
 
 前置条件：Docker。使用预构建镜像时不需要本地 Go 环境。
+
+`deploy/docker-compose.yml` 默认只绑定 `127.0.0.1`，并透传注册、登录限流、会话 TTL、数据库路径和 `AT_ALLOW_TMP_DATA` 等变量。若在宿主机反向代理后使用 Compose，请把 `AT_TRUSTED_PROXIES` 设为代理实际所在网段（通常是 Docker 网关，例如 `172.17.0.1/32`），并确保该 CIDR 不覆盖客户端网段。
 
 ### 使用预构建镜像
 
@@ -108,9 +112,14 @@ BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
 
 docker run -d --name ai-terminal \
   --restart unless-stopped \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -v /opt/ai-terminal/data:/opt/ai-terminal/data \
   -v /var/run/docker.sock:/var/run/docker.sock \
+  --read-only --tmpfs /tmp:rw,nosuid,size=256m \
+  --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+  --security-opt no-new-privileges \
+  --memory 1g --cpus 1 --pids-limit 512 \
+  --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
   -e AT_DATA_DIR=/opt/ai-terminal/data \
   -e AT_SANDBOX_RUNTIME=docker \
   -e AT_SANDBOX_WORKSPACE=/opt/ai-terminal/data/workspace \
@@ -123,7 +132,7 @@ docker run -d --name ai-terminal \
 
 ### 从源码构建
 
-前置条件：Go 1.26+、Docker。
+前置条件：Go 1.26.12+、Docker。
 
 ```bash
 # 构建沙箱镜像
@@ -173,7 +182,7 @@ bash deploy/install.sh up
 | `AT_DB_PATH` | `<data>/ai-terminal.db` | SQLite 路径 |
 | `AT_SECURE_COOKIES` | `true` | 生产默认开启；仅在本地 HTTP 调试时显式设为 `false` |
 | `AT_SESSION_TTL` | `168h` | 面板会话有效期 |
-| `AT_ALLOW_REGISTER` | `true` | 是否允许注册（首个用户始终可注册） |
+| `AT_ALLOW_REGISTER` | `false` | 是否允许注册（首个管理员需要初始化令牌；默认关闭） |
 | `AT_BOOTSTRAP_TOKEN` | 空 | 首个管理员注册时需要的初始化令牌；生产环境必须设置 |
 | `AT_ALLOW_INSECURE_BOOTSTRAP` | `false` | 仅本地调试：允许在直连回环且无转发头时无令牌创建首个管理员 |
 | `AT_SANDBOX_RUNTIME` | `docker` | `docker` 使用独立沙箱容器；`local` 使用单镜像内置进程沙箱 |
@@ -185,15 +194,17 @@ bash deploy/install.sh up
 | `AT_SANDBOX_IDLE` | `30m` | 空闲后自动停止沙箱 |
 | `AT_SANDBOX_WORKSPACE` | `<data>/workspace` | 共享工作区，不能是 `/` 或系统目录 |
 | `AT_RUNTIME_DIR` | `<data>/runtime` | 私有运行时目录，保存任务、会话、归档和临时文件 |
+| `AT_ALLOW_TMP_DATA` | `false` | 允许数据目录位于 `/tmp` 或 `/var/tmp` 下；默认拒绝，仅用于测试 |
 | `AT_EXEC_TIMEOUT` | `120s` | 单条命令默认超时 |
 | `AT_OUTPUT_LIMIT` | `100000` | 返回给 AI 的输出字节上限 |
 | `AT_MAX_OUTPUT_BYTES` | `4194304` | 单次执行收集的输出上限 |
 | `AT_WORKSPACE_QUOTA` | `2147483648` | 工作区 API 写入配额；命令写入在结束后检查，强限制需文件系统/卷配额 |
-| `AT_TRUSTED_PROXIES` | 空 | 信任的反向代理地址或 CIDR，逗号分隔；仅这些代理的 `X-Forwarded-For` 生效 |
+| `AT_TRUSTED_PROXIES` | Docker 模式 `127.0.0.0/8,::1/128`；local 模式空 | 信任的反向代理地址或 CIDR，逗号分隔；仅这些代理的 `X-Forwarded-For` 生效。可信 CIDR 不应覆盖真实客户端网段，否则无法区分客户端与代理地址 |
 | `AT_LOGIN_MAX_ATTEMPTS` | `5` | 登录失败次数上限 |
 | `AT_LOGIN_WINDOW` | `15m` | 失败计数窗口 |
 | `AT_LOGIN_BLOCK` | `15m` | 触发上限后的锁定时间 |
 | `AT_PUBLIC_URL` | 空 | 外部访问地址，例如 `https://mcp.example.com`，用于生成绝对签名链接和旧版 SSE endpoint |
+| `AT_PREPARE_TIMEOUT` | `300` | 启动时递归 chown/chmod 工作区与运行时目录的单次 `find` 超时秒数 |
 
 放在反向代理后面时，建议透传：
 
@@ -297,11 +308,13 @@ curl -s https://mcp.example.com/mcp/rpc \
 | `container_metrics` | 查看沙箱 | CPU、内存、网络、PID 实时用量 |
 | `container_reset` | 重置沙箱 | 重建容器，可选清空工作区 |
 
+后台任务命令会以明文保存在 SQLite 并返回给面板/MCP，便于审计和恢复；不要在命令中直接写入长期密钥、密码或私有 URL，改用运行时注入的短期凭据。
+
 `tools/list` 只返回当前密钥已授权的能力，未授权工具在 `tools/call` 时也会被拒绝。
 
 ### 静态预览
 
-`preview_url` 预览单个文件；`preview_site` 把目录作为静态站点挂在当前域名的 `/preview-site/<token>/` 下，自动补 `index.html`，支持相对路径的 CSS、JS、图片，适合 Vite、React、Vue 等静态构建产物。HTML 响应带 `Content-Security-Policy: sandbox allow-scripts allow-forms allow-modals allow-popups`，运行在不透明源，不会接触面板会话；其中没有 `allow-same-origin`。SVG 一律以附件下载，避免同源脚本执行。
+`preview_url` 预览单个文件；`preview_site` 把目录作为静态站点挂在当前域名的 `/preview-site/<token>/` 下，自动补 `index.html`，支持相对路径的 CSS、JS、图片，适合 Vite、React、Vue 等静态构建产物。HTML 响应运行在不透明源，不会接触面板会话；其中没有 `allow-same-origin`。单文件预览使用 `default-src 'none'`、`connect-src 'none'`、`form-action 'none'` 禁止任意外联；站点预览限制为 `'self'` 并显式加入当前外部访问 origin（优先 `AT_PUBLIC_URL`，其次可信代理的 `X-Forwarded-Host`/`X-Forwarded-Proto`，最后回退请求 Host），同时允许 `data:`/`blob:` 图片与内联样式/脚本以支持静态构建产物。SVG 一律以附件下载，避免同源脚本执行。
 
 本项目不做端口反向代理或动态服务穿透。需要动态 Web/API 预览时，请把服务放在本项目之外运行。
 
@@ -323,7 +336,7 @@ curl -s https://mcp.example.com/mcp/rpc \
 2. 每次调用更新最后使用时间。
 3. 空闲超过 `AT_SANDBOX_IDLE` 自动停止，下次调用自动启动。
 4. 面板“重置”或 `container_reset` 执行 `stop + remove + create + start`，可选清空工作区。
-5. 命令在 `/workspace` 执行；任务脚本、日志、会话与归档保存在工作区之外的私有运行时目录，并通过独立 bind mount 暴露为 `/run/ai-terminal`。
+5. 命令在 `/workspace` 执行；任务脚本、日志、会话与归档保存在工作区之外的私有运行时目录；Docker 模式仅将 `jobs` 与 `sessions` 子目录以独立可写 bind mount 暴露为 `/run/ai-terminal/jobs` 与 `/run/ai-terminal/sessions`。
 
 默认资源上限：512 MiB 内存、1 CPU、256 PIDs。参考占用（空闲、单实例）：
 
@@ -345,8 +358,8 @@ curl -s https://mcp.example.com/mcp/rpc \
 - 控制进程使用 `os.Root` 约束所有工作区和运行时文件操作；绝对符号链接、越界相对链接和 `..` 逃逸都会被拒绝，运行时目录不位于工作区内
 - 面板密码使用 bcrypt；会话与 MCP 密钥只存哈希；生产环境必须配置 `AT_BOOTSTRAP_TOKEN`，首个管理员注册必须携带该令牌；仅在显式开启 `AT_ALLOW_INSECURE_BOOTSTRAP=true` 且直连回环、无转发头时允许无令牌初始化
 - 登录失败按 IP 与 IP + 用户名双重限流并临时锁定；注册接口也有限流；面板写操作使用 CSRF 双重提交校验
-- 默认只信任回环代理的 `X-Forwarded-For`；服务不读取 `X-Real-IP`。通过反向代理部署时用 `AT_TRUSTED_PROXIES` 配置代理地址或 CIDR，不要信任整个私网
-- 支持自助修改密码、管理员重置密码、登出所有设备；修改或重置密码会同时撤销该用户全部登录会话和 MCP 密钥，需要重新登录并重新创建密钥
+- Docker 模式默认只信任回环代理的 `X-Forwarded-For`；local 模式默认不信任转发头，因为沙箱命令与控制进程共享回环。服务不读取 `X-Real-IP`。通过反向代理部署时用 `AT_TRUSTED_PROXIES` 配置代理地址或 CIDR，不要信任整个私网
+- 支持自助修改密码、管理员重置密码、登出所有设备；修改或重置密码会同时撤销该用户全部登录会话、MCP 密钥和 runtime shell 会话，登出所有设备也会关闭 runtime shell 会话，需要重新登录并重新创建密钥。已启动的后台任务不会因修改密码或登出而终止。删除用户会同时终止并删除其后台任务和 runtime 会话。已签发的 HMAC 临时链接无法按用户撤销，只会按过期时间或关闭全局临时访问失效
 - 请求日志记录方法、路径、状态、耗时与来源 IP，不记录查询串；预览站点 token 在日志中脱敏
 - 文件工具拒绝 `..` 与符号链接逃逸；单次读取和编辑默认上限 8 MiB，上传上限 200 MiB 且流式写盘
 - 后台任务记录所属用户和密钥，普通用户只能查看、终止自己的任务；持久会话也按用户校验所有权
@@ -356,15 +369,15 @@ curl -s https://mcp.example.com/mcp/rpc \
 - 签名 URL 带过期时间与 HMAC 校验；优先使用 `AT_PUBLIC_URL` 生成外部链接
 - 关键操作写入审计日志，审计记录保留 30 天
 
-Docker 模式容器内默认以 root 运行，以便 AI 执行 `apk` / `apt` 安装软件；控制进程以 root 持有 Docker socket，务必只把服务暴露给可信用户，并优先通过 HTTPS 反向代理部署。local 模式的命令以非 root 的 `sandbox` 用户运行，不能安装系统包；Python 依赖建议使用 `python3 -m venv .venv`，`pip --user` 在 Alpine 上会被 PEP 668 拒绝，必要时使用 `--break-system-packages`。`npm` 可在工作区安装项目依赖。
+Docker 模式容器内默认以 root 运行，但根文件系统是只读的，`/tmp` 为受限 tmpfs，因此不能通过 `apk` / `apt` 安装系统包；请在 workspace 内使用项目自带的运行时或虚拟环境，Python 依赖建议使用 `python3 -m venv .venv`，`pip --user` 在 Alpine 上会被 PEP 668 拒绝，必要时使用 `--break-system-packages`。`npm` 可在工作区安装项目依赖。控制进程以 root 持有 Docker socket，务必只把服务暴露给可信用户，并优先通过 HTTPS 反向代理部署。local 模式的命令以非 root 的 `sandbox` 用户运行，同样不能安装系统包。
 
-工作区和运行时目录是可写宿主 bind mount。沙箱已移除 `SETFCAP`，容器无法在宿主目录写入文件能力；但在 rootful Docker 下，容器 root 仍可在宿主目录创建 setuid root 文件并修改文件属主/权限。多用户宿主机必须使用 rootless Docker 或 Docker userns-remap，或把数据目录放在 `nosuid,nodev` 挂载点上。默认 rootful Docker + 可写 bind mount 仅适合单用户主机。local 模式的 sandbox 用户也能在宿主工作区创建文件；宿主不应直接执行工作区中的二进制。启动时如果检测到数据目录所在文件系统未启用 `nosuid`，或 Docker 未启用 rootless/userns，进程会输出警告。
+工作区和运行时目录是可写宿主 bind mount。沙箱已移除 `SETFCAP`，容器无法在宿主目录写入文件能力；但在 rootful Docker 下，容器 root 仍可在宿主目录创建 setuid root 文件并修改文件属主/权限。多用户宿主机必须使用 rootless Docker 或 Docker userns-remap，或把数据目录放在 `nosuid,nodev` 挂载点上。默认 rootful Docker + 可写 bind mount 仅适合单用户主机。local 模式的 sandbox 用户也能在宿主工作区创建文件；宿主不应直接执行工作区中的二进制。启动时如果检测到工作区或运行时目录所在文件系统未启用 `nosuid`，或 Docker 未启用 rootless/userns，进程会输出警告。
 
-当前采用单沙箱共享模型：所有用户和密钥共享同一个 `/workspace`，彼此可以看到和修改工作区文件；任务所有权只限制任务列表、任务状态和终止操作。Docker 模式下运行时目录暴露为容器内可写的 `/run/ai-terminal`；local 模式使用 `AT_RUNTIME_DIR` 的宿主路径。拥有 `exec` 权限的用户可以读取任务日志、会话输出和归档，也可以修改自己可见的会话控制文件。需要用户间强制隔离时，应为每个用户部署独立实例，或使用独立容器与运行时目录。
+当前采用单沙箱共享模型：所有用户和密钥共享同一个 `/workspace`，彼此可以看到和修改工作区文件；任务所有权只限制任务列表、任务状态和终止操作。Docker 模式下只有 `jobs` 和 `sessions` 两个运行时子目录以可写 bind mount 暴露为 `/run/ai-terminal/jobs` 与 `/run/ai-terminal/sessions`，运行时根目录、`transfers` 与 `tmp` 不进入沙箱；local 模式使用 `AT_RUNTIME_DIR` 的宿主路径，且 `jobs`/`sessions` 顶层目录由控制进程持有。拥有 `exec` 权限的用户可以读取任务日志、会话输出和归档，也可以修改自己可见的会话控制文件。需要用户间强制隔离时，应为每个用户部署独立实例，或使用独立容器与运行时目录。
 
 HTTPS 部署时设置 `AT_PUBLIC_URL=https://...`（会自动启用 Secure cookie），或显式设置 `AT_SECURE_COOKIES=true`。仅本地 HTTP 调试时才应保持 `false`。
 
-单镜像 local 模式以 root 启动入口脚本，需要 `CAP_CHOWN`、`CAP_DAC_OVERRIDE`、`CAP_FOWNER`、`CAP_FSETID`、`CAP_KILL`、`CAP_SETUID`、`CAP_SETGID` 来授权数据卷、写入沙箱文件、清理沙箱进程并降权命令。`deploy/docker-compose.yml` 运行 Docker 沙箱并丢弃全部 capability；切换到 local 运行时，请使用单镜像 `docker run` 命令并显式保留上述 capability，或改用非 root 用户启动并确保数据卷可写。
+单镜像 local 模式以 root 启动入口脚本，需要 `CAP_CHOWN`、`CAP_DAC_OVERRIDE`、`CAP_FOWNER`、`CAP_FSETID`、`CAP_KILL`、`CAP_SETUID`、`CAP_SETGID` 来授权数据卷、写入沙箱文件、清理沙箱进程并降权命令。`deploy/docker-compose.yml` 固定运行 Docker 沙箱，丢弃全部 capability 后仅保留宿主机数据卷写入所需的 `CAP_DAC_OVERRIDE` 与 `CAP_FOWNER`，不支持切换到 local 运行时；如需 local 模式，请使用单镜像 `docker run` 命令并显式保留上述 capability，或改用非 root 用户启动并确保数据卷可写。
 
 ## 开发
 
@@ -436,7 +449,7 @@ Docker 模式下控制进程需要访问 `/var/run/docker.sock`；Compose 和示
 
 **镜像构建提示 Go 版本不匹配**
 
-`go.mod` 要求 Go 1.26，Dockerfile 使用 `golang:1.26-alpine`。升级本地 Go 或使用容器构建。
+`go.mod` 声明 `go 1.26.0` 和 `toolchain go1.26.12`，Dockerfile 使用 `golang:1.26.12-alpine`。升级本地 Go 或使用容器构建。
 
 ## License
 

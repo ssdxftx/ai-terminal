@@ -119,6 +119,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// registration quota is already reserved, so a burst cannot bypass it.
 	if !s.acquireBcrypt(r.Context()) {
 		fail()
+		writeErr(w, http.StatusServiceUnavailable, "server busy; retry shortly")
 		return
 	}
 	hash, err := auth.HashPassword(body.Password)
@@ -153,7 +154,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.registerLimiter.finishCounted(limiterKey, true)
-			_ = s.store.AddAudit(&user.ID, nil, "register", "role=admin", s.clientIP(r))
+			s.addAudit(&user.ID, nil, "register", "role=admin", s.clientIP(r))
 			writeJSON(w, http.StatusCreated, map[string]any{"user": toUserView(user)})
 			return
 		}
@@ -201,26 +202,13 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// can create accounts indefinitely by resetting the limiter after every
 	// success. The per-window cap applies to both failures and successes.
 	s.registerLimiter.finishCounted(limiterKey, true)
-	_ = s.store.AddAudit(&user.ID, nil, "register", "role="+role, s.clientIP(r))
+	s.addAudit(&user.ID, nil, "register", "role="+role, s.clientIP(r))
 	writeJSON(w, http.StatusCreated, map[string]any{"user": toUserView(user)})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}
-	if !decodeJSON(w, r, &body) {
-		return
-	}
-	body.Username = strings.TrimSpace(body.Username)
-	if len(body.Username) > auth.MaxUsernameLen {
-		writeErr(w, http.StatusUnauthorized, "invalid username or password")
-		return
-	}
 	ip := s.clientIP(r)
 	ipKey := "ip|" + ip
-	userKey := ip + "|" + auth.HashToken(strings.ToLower(body.Username))
 	okIP, waitIP := s.loginLimiter.begin(ipKey)
 	if !okIP {
 		secs := int(waitIP.Seconds()) + 1
@@ -228,19 +216,51 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("too many failed attempts, retry in %d seconds", secs))
 		return
 	}
+	ipDone := false
+	finishIP := func(success bool) {
+		if !ipDone {
+			s.loginLimiter.finish(ipKey, success)
+			ipDone = true
+		}
+	}
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if !decodeJSON(w, r, &body) {
+		finishIP(false)
+		return
+	}
+	body.Username = strings.TrimSpace(body.Username)
+	if len(body.Username) > auth.MaxUsernameLen {
+		// Reject oversized usernames before lowercasing/hashing them, but
+		// still charge the IP failure budget.
+		finishIP(false)
+		s.addAudit(nil, nil, "login_failed", "username="+auditValue(body.Username), ip)
+		writeErr(w, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
+	userKey := ip + "|" + auth.HashToken(strings.ToLower(body.Username))
 	okUser, waitUser := s.loginLimiter.begin(userKey)
 	if !okUser {
-		s.loginLimiter.finish(ipKey, true)
+		finishIP(true)
 		secs := int(waitUser.Seconds()) + 1
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
 		writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("too many failed attempts, retry in %d seconds", secs))
 		return
 	}
+	userDone := false
+	finish := func(ipSuccess, userSuccess bool) {
+		finishIP(ipSuccess)
+		if !userDone {
+			s.loginLimiter.finish(userKey, userSuccess)
+			userDone = true
+		}
+	}
 
 	user, err := s.store.GetUserByUsername(body.Username)
 	if err != nil && !errors.Is(err, db.ErrNotFound) {
-		s.loginLimiter.finish(ipKey, true)
-		s.loginLimiter.finish(userKey, true)
+		finish(true, true)
 		writeErr(w, http.StatusInternalServerError, "database error")
 		return
 	}
@@ -251,28 +271,26 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// Always run a bcrypt comparison, including for unknown users, so login
 	// timing does not reveal whether a username exists.
 	if !s.acquireBcrypt(r.Context()) {
-		s.loginLimiter.finish(ipKey, true)
-		s.loginLimiter.finish(userKey, true)
+		finish(true, true)
+		writeErr(w, http.StatusServiceUnavailable, "server busy; retry shortly")
 		return
 	}
 	valid := auth.CheckPassword(hash, body.Password)
 	s.releaseBcrypt()
 	if err != nil || !valid {
-		s.loginLimiter.finish(ipKey, false)
-		s.loginLimiter.finish(userKey, false)
-		_ = s.store.AddAudit(nil, nil, "login_failed", "username="+auditValue(body.Username), ip)
+		finish(false, false)
+		s.addAudit(nil, nil, "login_failed", "username="+auditValue(body.Username), ip)
 		writeErr(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
-	s.loginLimiter.finish(ipKey, true)
-	s.loginLimiter.finish(userKey, true)
+	finish(true, true)
 	s.loginLimiter.reset(userKey)
 	if err := s.issueSessionWithPassword(w, user.ID, user.PasswordHash); err != nil {
 		writeSessionFailure(w, err)
 		return
 	}
 	_ = s.store.TouchLastLogin(user.ID)
-	_ = s.store.AddAudit(&user.ID, nil, "login", "", s.clientIP(r))
+	s.addAudit(&user.ID, nil, "login", "", s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"user": toUserView(user)})
 }
 
@@ -283,7 +301,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	s.clearSessionCookie(w)
 	if user != nil {
-		_ = s.store.AddAudit(&user.ID, nil, "logout", "", s.clientIP(r))
+		s.addAudit(&user.ID, nil, "logout", "", s.clientIP(r))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -297,7 +315,17 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePermissions(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"permissions": perm.Definitions})
+	defs := perm.Definitions
+	if user := userFrom(r); user == nil || user.Role != "admin" {
+		filtered := make([]perm.Definition, 0, len(defs))
+		for _, def := range defs {
+			if def.Bit != perm.ContainerReset {
+				filtered = append(filtered, def)
+			}
+		}
+		defs = filtered
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"permissions": defs})
 }
 
 // loopbackSetupAllowed permits the first administrator to be created without

@@ -42,7 +42,7 @@ func (m *Manager) RunCode(ctx context.Context, language, code string, timeout ti
 	// directory is control-process private, so keep run_code scripts in a
 	// dedicated workspace directory that already has the right ownership for
 	// both local and Docker runtimes.
-	if _, err := m.writeFileAtomic(name, strings.NewReader(code), 1<<20, false); err != nil {
+	if _, err := m.writeFileAtomic(ctx, name, strings.NewReader(code), 1<<20, false); err != nil {
 		return nil, err
 	}
 	defer func() { _ = m.Delete(name) }()

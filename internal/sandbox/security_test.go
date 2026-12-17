@@ -142,6 +142,23 @@ func TestWriteFileFromRejectsOversize(t *testing.T) {
 	}
 }
 
+func TestEditFileRejectsAmplificationBeforeAllocation(t *testing.T) {
+	m := newTestManager(t)
+	if err := m.WriteFile("big.txt", strings.Repeat(" ", maxEditBytes)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.EditFile("big.txt", " ", "  ", true); err == nil {
+		t.Fatal("expected edit amplification to be rejected")
+	}
+	content, _, _, err := m.ReadFile("big.txt", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if content != "                " {
+		t.Fatalf("file changed after rejected edit: %q", content)
+	}
+}
+
 func TestDeleteDoesNotFollowSymlink(t *testing.T) {
 	m := newTestManager(t)
 	outside := t.TempDir()

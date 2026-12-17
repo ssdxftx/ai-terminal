@@ -15,13 +15,15 @@ import (
 )
 
 const (
-	maxSearchFileBytes   = 2 << 20
-	maxSearchLineBytes   = 1 << 20
-	maxSearchTextBytes   = 512
-	maxSearchResultBytes = 2 << 20
-	maxSearchFiles       = 20000
-	maxSearchEntries     = 100000
-	maxSearchTotalBytes  = 256 << 20
+	maxSearchFileBytes    = 2 << 20
+	maxSearchLineBytes    = 1 << 20
+	maxSearchTextBytes    = 512
+	maxSearchResultBytes  = 2 << 20
+	maxSearchFiles        = 20000
+	maxSearchEntries      = 100000
+	maxSearchTotalBytes   = 256 << 20
+	maxSearchPatternBytes = 4 << 10
+	maxSearchGlobBytes    = 1 << 10
 )
 
 // SearchHit is one matching line from a workspace search.
@@ -31,10 +33,38 @@ type SearchHit struct {
 	Text string `json:"text"`
 }
 
+type searchLimits struct {
+	totalBytes int64
+	files      int
+	entries    int
+	lineBytes  int
+}
+
+func defaultSearchLimits() searchLimits {
+	return searchLimits{
+		totalBytes: maxSearchTotalBytes,
+		files:      maxSearchFiles,
+		entries:    maxSearchEntries,
+		lineBytes:  maxSearchLineBytes,
+	}
+}
+
 // Search walks the workspace and returns lines matching pattern.
 func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSensitive bool, max int) ([]SearchHit, bool, error) {
+	m.lifecycle.RLock()
+	defer m.lifecycle.RUnlock()
+	return m.search(ctx, rel, pattern, glob, caseSensitive, max, defaultSearchLimits())
+}
+
+func (m *Manager) search(ctx context.Context, rel, pattern, glob string, caseSensitive bool, max int, limits searchLimits) ([]SearchHit, bool, error) {
 	if strings.TrimSpace(pattern) == "" {
 		return nil, false, errors.New("pattern is required")
+	}
+	if len(pattern) > maxSearchPatternBytes {
+		return nil, false, fmt.Errorf("pattern exceeds %d bytes", maxSearchPatternBytes)
+	}
+	if len(glob) > maxSearchGlobBytes {
+		return nil, false, fmt.Errorf("glob exceeds %d bytes", maxSearchGlobBytes)
 	}
 	expr := pattern
 	if !caseSensitive {
@@ -58,8 +88,13 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 		return nil, false, fmt.Errorf("read mount table: %w", err)
 	}
 	canonicalRoot := canonicalMountPath(root.Name())
-	if name != "." && mountWithinCanonical(mounts, canonicalRoot, filepath.Join(canonicalRoot, name)) {
-		return nil, false, ErrCrossDevice
+	target, err := mountBoundaryTarget(mounts, canonicalRoot, name, false)
+	if err != nil {
+		return nil, false, err
+	}
+	name, err = filepath.Rel(canonicalRoot, target)
+	if err != nil {
+		return nil, false, err
 	}
 	info, err := root.Lstat(name)
 	if err != nil {
@@ -93,7 +128,7 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if scannedFiles >= maxSearchFiles || scannedBytes >= maxSearchTotalBytes {
+		if scannedFiles >= limits.files || scannedBytes >= limits.totalBytes {
 			truncated = true
 			return false, nil
 		}
@@ -108,23 +143,15 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 		// Charge only bytes actually read. Charging the full file size before
 		// the read made the current file consume its own budget twice.
 		scannedFiles++
-		if scannedFiles > maxSearchFiles || scannedBytes >= maxSearchTotalBytes {
+		if scannedFiles > limits.files || scannedBytes >= limits.totalBytes {
 			truncated = true
 			return false, nil
 		}
 		if fi.Size() > maxSearchFileBytes {
 			return true, nil
 		}
-		var head [8192]byte
-		n, _ := f.Read(head[:])
-		if bytes.Contains(head[:n], []byte{0}) {
-			return true, nil
-		}
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return true, nil
-		}
 		remaining := int64(maxSearchFileBytes)
-		if left := maxSearchTotalBytes - scannedBytes; left < remaining {
+		if left := limits.totalBytes - scannedBytes; left < remaining {
 			remaining = left
 		}
 		if remaining <= 0 {
@@ -132,8 +159,18 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 			return false, nil
 		}
 		cr := &countingReader{r: io.LimitReader(f, remaining+1)}
-		scanner := bufio.NewScanner(cr)
-		scanner.Buffer(scanBuf[:0], maxSearchLineBytes)
+		defer func() { scannedBytes += cr.n }()
+		var head [8192]byte
+		n, _ := cr.Read(head[:])
+		if bytes.Contains(head[:n], []byte{0}) {
+			return true, nil
+		}
+		var src io.Reader = cr
+		if n > 0 {
+			src = io.MultiReader(bytes.NewReader(head[:n]), cr)
+		}
+		scanner := bufio.NewScanner(src)
+		scanner.Buffer(scanBuf[:0], limits.lineBytes)
 		lineNo := 0
 		for scanner.Scan() {
 			lineNo++
@@ -160,7 +197,6 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 				}
 			}
 		}
-		scannedBytes += cr.n
 		if cr.n > remaining {
 			truncated = true
 			return false, nil
@@ -177,27 +213,26 @@ func (m *Manager) Search(ctx context.Context, rel, pattern, glob string, caseSen
 		return true, nil
 	}
 	if !info.IsDir() {
+		if glob != "" {
+			if ok, _ := filepath.Match(glob, filepath.Base(name)); !ok {
+				return nil, false, nil
+			}
+		}
 		scannedEntries = 1
 		if _, err := searchFile(name); err != nil {
 			return nil, false, err
 		}
 		return hits, truncated, nil
 	}
-	err = fs.WalkDir(root.FS(), name, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if p != name && isMountPoint(mounts, filepath.Join(canonicalRoot, filepath.FromSlash(p))) {
+	err = walkRoot(ctx, root, name, func(p string, d fs.DirEntry) error {
+		if isMountPoint(mounts, filepath.Join(canonicalRoot, filepath.FromSlash(p))) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
 			return nil
 		}
 		scannedEntries++
-		if scannedEntries > maxSearchEntries {
+		if scannedEntries > limits.entries {
 			truncated = true
 			return io.EOF
 		}

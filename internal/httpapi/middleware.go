@@ -32,21 +32,14 @@ func (s *Server) csrf(next http.Handler) http.Handler {
 		if c, err := r.Cookie(csrfCookie); err == nil {
 			token = c.Value
 		}
-		if token == "" {
+		if token == "" && r.URL.Path != "/api/csrf" {
 			generated, err := auth.RandomID(16)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, "random generation failed")
 				return
 			}
 			token = generated
-			http.SetCookie(w, &http.Cookie{
-				Name:     csrfCookie,
-				Value:    token,
-				Path:     "/",
-				MaxAge:   24 * 60 * 60,
-				SameSite: http.SameSiteLaxMode,
-				Secure:   s.cfg.SecureCookies,
-			})
+			s.setCSRFCookie(w, token)
 		}
 		if isMutating(r.Method) && strings.HasPrefix(r.URL.Path, "/api/") {
 			header := r.Header.Get("X-CSRF-Token")
@@ -134,19 +127,36 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) publicBaseURL() *url.URL {
+	if s == nil || s.cfg == nil || s.cfg.PublicBaseURL == "" {
+		return nil
+	}
+	if s.publicBase != nil {
+		return s.publicBase
+	}
+	parsed, _ := url.Parse(s.cfg.PublicBaseURL)
+	return parsed
+}
+
 // originAllowed accepts the request Host, the configured public origin, and
 // the first X-Forwarded-Host value when the immediate peer is a trusted
 // proxy. Comparing only r.Host breaks deployments where nginx rewrites Host.
 func (s *Server) originAllowed(r *http.Request, u *url.URL) bool {
-	if u.Host == "" {
+	if u == nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	public, _ := url.Parse(s.cfg.PublicBaseURL)
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	public := s.publicBaseURL()
 	if strings.EqualFold(u.Host, r.Host) {
-		if r.TLS == nil && public != nil && strings.EqualFold(public.Host, r.Host) && public.Scheme != "" {
+		if r.TLS != nil {
+			return strings.EqualFold(u.Scheme, "https")
+		}
+		if public != nil && strings.EqualFold(public.Host, r.Host) && public.Scheme != "" {
 			return strings.EqualFold(u.Scheme, public.Scheme)
 		}
-		return u.Scheme == "http" || u.Scheme == "https"
+		return true
 	}
 	if public != nil && public.Host != "" && strings.EqualFold(u.Host, public.Host) {
 		return public.Scheme == "" || strings.EqualFold(u.Scheme, public.Scheme)

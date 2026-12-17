@@ -1,9 +1,12 @@
 package sandbox
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,6 +154,40 @@ func TestSearchTruncatesLongLines(t *testing.T) {
 	}
 }
 
+func TestSearchRejectsOversizedPattern(t *testing.T) {
+	m := newTestManager(t)
+	pattern := strings.Repeat("a", maxSearchPatternBytes+1)
+	if _, _, err := m.Search(context.Background(), "/", pattern, "", false, 10); err == nil {
+		t.Fatal("expected oversized pattern to be rejected")
+	}
+	glob := strings.Repeat("a", maxSearchGlobBytes+1)
+	if _, _, err := m.Search(context.Background(), "/", "a", glob, false, 10); err == nil {
+		t.Fatal("expected oversized glob to be rejected")
+	}
+}
+
+func TestCleanupOrphanSessionsSkipsProbeErrors(t *testing.T) {
+	m := newTestManager(t)
+	name := "sessions/probe-error"
+	if err := m.writeRuntime(name+"/shell.pid", []byte("999999 generation"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(m.runtimeRootDir(), filepath.FromSlash(name))
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(dir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CleanupOrphanSessions(context.Background(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(dir); err != nil {
+		t.Fatalf("session was removed after a probe error: %v", err)
+	}
+}
+
 func TestSessionOwnership(t *testing.T) {
 	m := newTestManager(t)
 	owner := SessionAccess{UserID: 1}
@@ -292,6 +329,72 @@ func TestArchiveLongDirectoryName(t *testing.T) {
 	f.Close()
 }
 
+func TestArchiveIncludesEmptyDirectory(t *testing.T) {
+	m := newTestManager(t)
+	if err := os.MkdirAll(filepath.Join(m.cfg.SandboxWorkspace, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path, archived, err := m.PrepareDownload(context.Background(), "empty")
+	if err != nil || !archived {
+		t.Fatalf("prepare download: archived=%v err=%v", archived, err)
+	}
+	f, _, err := m.OpenTransfer(strings.TrimPrefix(path, ArchivePrefix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	hdr, err := tr.Next()
+	if err != nil {
+		t.Fatalf("archive has no entries: %v", err)
+	}
+	if hdr.Name != "empty/" || hdr.Typeflag != tar.TypeDir {
+		t.Fatalf("first entry = %q type %d", hdr.Name, hdr.Typeflag)
+	}
+	if _, err := tr.Next(); err != io.EOF {
+		t.Fatalf("unexpected extra archive entry: %v", err)
+	}
+}
+
+func TestJobsStorageUsageReportsUnattributedFiles(t *testing.T) {
+	m := newLocalTestManager(t)
+	if err := m.ensureRuntimeDirs(); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(m.runtimeRootDir(), "jobs", "aaaa.log")
+	if err := os.WriteFile(name, []byte("not-a-db-job"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	total, unattributed, _, err := m.jobsStorageUsage(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total < int64(len("not-a-db-job")) || unattributed < int64(len("not-a-db-job")) {
+		t.Fatalf("total=%d unattributed=%d", total, unattributed)
+	}
+}
+
+func TestMoveFileNoReplaceKeepsExistingTarget(t *testing.T) {
+	m := newTestManager(t)
+	if err := m.WriteFile("a.txt", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.WriteFile("b.txt", "b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.MoveFileNoReplace("a.txt", "b.txt"); err == nil {
+		t.Fatal("expected no-replace move to fail")
+	}
+	if got, err := os.ReadFile(filepath.Join(m.cfg.SandboxWorkspace, "b.txt")); err != nil || string(got) != "b" {
+		t.Fatalf("target changed: %q err=%v", got, err)
+	}
+}
+
 func TestStartBackgroundRejectsLargeCommand(t *testing.T) {
 	m := newTestManager(t)
 	command := strings.Repeat("x", maxJobCommandBytes+1)
@@ -335,5 +438,154 @@ func TestWorkspaceQuotaReservationsAreSerialized(t *testing.T) {
 	}
 	if used > 100 {
 		t.Fatalf("workspace usage = %d, want <= 100", used)
+	}
+}
+
+func TestEnsureRuntimeDirsRepairsInvalidSubdirs(t *testing.T) {
+	m := newTestManager(t)
+	if err := m.ensureRuntimeDirs(); err != nil {
+		t.Fatal(err)
+	}
+	base := m.runtimeRootDir()
+	for _, name := range []string{"jobs", "sessions", "transfers", "tmp"} {
+		path := filepath.Join(base, name)
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+		if name == "jobs" {
+			if err := os.Symlink(m.cfg.SandboxWorkspace, path); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := os.WriteFile(path, []byte("not a directory"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := m.ensureRuntimeDirs(); err != nil {
+			t.Fatalf("repair %s: %v", name, err)
+		}
+		info, err := os.Lstat(path)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("%s was not repaired: info=%v err=%v", name, info, err)
+		}
+	}
+}
+
+func TestCleanupJobDirRemovesInvalidEntries(t *testing.T) {
+	m := newLocalTestManager(t)
+	if err := m.ensureRuntimeDirs(); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(m.runtimeRootDir(), "jobs", "not-a-job")
+	if err := os.WriteFile(bad, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.cleanupJobDir(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(bad); !os.IsNotExist(err) {
+		t.Fatalf("invalid job entry was not removed: %v", err)
+	}
+}
+
+func TestWriteRuntimeRejectsSymlinkedParent(t *testing.T) {
+	m := newTestManager(t)
+	if err := m.ensureRuntimeDirs(); err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(m.runtimeRootDir(), "sessions", "real")
+	if err := os.MkdirAll(real, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(m.runtimeRootDir(), "sessions", "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.writeRuntime("sessions/link/owner", []byte("1"), 0o600); err == nil {
+		t.Fatal("expected symlinked runtime parent to be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(real, "owner")); !os.IsNotExist(err) {
+		t.Fatalf("write followed symlinked parent: %v", err)
+	}
+}
+
+func TestCleanupJobDirRemovesValidOrphanFiles(t *testing.T) {
+	m := newLocalTestManager(t)
+	if err := m.ensureRuntimeDirs(); err != nil {
+		t.Fatal(err)
+	}
+	orphan := filepath.Join(m.runtimeRootDir(), "jobs", "orphan.log")
+	if err := os.WriteFile(orphan, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.cleanupJobDir(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("valid orphan job file was not removed: %v", err)
+	}
+}
+
+func TestSessionShellAliveRejectsReusedPID(t *testing.T) {
+	m := newLocalTestManager(t)
+	if err := m.ensureRuntimeDirs(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.writeRuntime("sessions/reused/shell.pid", []byte(fmt.Sprintf("%d gen", os.Getpid())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if m.sessionShellAlive(context.Background(), "", "reused", "gen") {
+		t.Fatal("reused pid was treated as a live session shell")
+	}
+}
+
+func TestSessionProcessAliveFallsBackWhenPIDFileMissing(t *testing.T) {
+	m := newLocalTestManager(t)
+	ctx := context.Background()
+	access := SessionAccess{UserID: 1}
+	if _, err := m.ExecSession(ctx, "true", "fallback", 5*time.Second, access); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = m.CloseSession(context.Background(), "fallback", SessionAccess{UserID: 1, Admin: true})
+	})
+	if err := m.removeRuntime("sessions/fallback/shell.pid"); err != nil {
+		t.Fatal(err)
+	}
+	alive, err := m.sessionProcessAlive(ctx, "fallback", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !alive {
+		t.Fatal("live session reported dead when shell.pid was missing")
+	}
+	if err := m.removeRuntime("sessions/fallback/keep.pid"); err != nil {
+		t.Fatal(err)
+	}
+	alive, err = m.sessionProcessAlive(ctx, "fallback", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !alive {
+		t.Fatal("live session reported dead when both pid files were missing")
+	}
+}
+
+func TestUserLifecycleBlocksNewSessionsAndJobs(t *testing.T) {
+	m := newLocalTestManager(t)
+	release := m.BeginUserLifecycle(9)
+	defer release()
+	if !m.UserLifecycleBlocked(9) {
+		t.Fatal("user lifecycle block was not visible")
+	}
+	if _, err := m.sessionState("blocked-session", SessionAccess{UserID: 9}); !errors.Is(err, ErrUserLifecycle) {
+		t.Fatalf("sessionState err = %v, want ErrUserLifecycle", err)
+	}
+	if _, err := m.StartBackground(context.Background(), "true", JobAccess{UserID: 9}); !errors.Is(err, ErrUserLifecycle) {
+		t.Fatalf("StartBackground err = %v, want ErrUserLifecycle", err)
+	}
+	release()
+	if m.UserLifecycleBlocked(9) {
+		t.Fatal("user lifecycle block was not released")
 	}
 }

@@ -50,11 +50,35 @@ func (m *Manager) signingSecret() (string, error) {
 // an administrator changes them.
 func (m *Manager) InvalidateAccessCache() {
 	m.accessMu.Lock()
+	m.accessGen++
 	m.accessValid = false
 	m.accessMu.Unlock()
 	m.secretMu.Lock()
 	m.secretValid = false
 	m.secretMu.Unlock()
+}
+
+// RotateSigningSecret replaces the HMAC key used for signed transfer and site
+// links so links issued under the previous access policy can never validate
+// again, even if temporary access is disabled and later re-enabled.
+func (m *Manager) RotateSigningSecret() error {
+	candidate, err := auth.RandomID(32)
+	if err != nil {
+		return err
+	}
+	if err := m.store.SetSetting(signingSecretKey, candidate); err != nil {
+		return err
+	}
+	m.secretMu.Lock()
+	m.secretValue = candidate
+	m.secretAt = time.Now()
+	m.secretValid = true
+	m.secretMu.Unlock()
+	m.accessMu.Lock()
+	m.accessGen++
+	m.accessValid = false
+	m.accessMu.Unlock()
+	return nil
 }
 
 func (m *Manager) sign(action, rel string, exp int64) (string, error) {

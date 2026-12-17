@@ -128,6 +128,29 @@ func (s *Store) GetKeyByID(id int64) (*MCPKey, error) {
 	return scanKey(s.db.QueryRow(`SELECT `+keyColumns+` FROM mcp_keys WHERE id = ?`, id))
 }
 
+// GetKeyForCall loads the fields needed to authorize a tool call, including
+// the stored hash so callers can detect a concurrent key rotation.
+func (s *Store) GetKeyForCall(id int64) (*MCPKey, error) {
+	var k MCPKey
+	var last sql.NullInt64
+	var enabled int
+	err := s.db.QueryRow(`SELECT id, user_id, name, key_prefix, key_hash, permissions, enabled, last_used_at, created_at
+		FROM mcp_keys WHERE id = ?`, id).
+		Scan(&k.ID, &k.UserID, &k.Name, &k.KeyPrefix, &k.KeyHash, &k.Permissions, &enabled, &last, &k.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	k.Enabled = enabled != 0
+	if last.Valid {
+		v := last.Int64
+		k.LastUsedAt = &v
+	}
+	return &k, nil
+}
+
 // UpdateKeyName renames a key.
 func (s *Store) UpdateKeyName(id int64, name string) error {
 	_, err := s.db.Exec(`UPDATE mcp_keys SET name = ? WHERE id = ?`, name, id)

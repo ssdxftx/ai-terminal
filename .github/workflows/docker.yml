@@ -61,6 +61,9 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          pull: true
+          provenance: true
+          sbom: true
           cache-from: type=gha,scope=app
           cache-to: type=gha,mode=max,scope=app
 
@@ -95,7 +98,7 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ github.repository }}-sandbox
           tags: |
-            type=raw,value=${{ matrix.flavor }}
+            type=raw,value=${{ matrix.flavor }},enable={{is_default_branch}}
             type=raw,value=${{ matrix.flavor }}-latest,enable={{is_default_branch}}
             type=sha,prefix=${{ matrix.flavor }}-sha-
             type=semver,pattern={{version}}-${{ matrix.flavor }}
@@ -113,6 +116,9 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          pull: true
+          provenance: true
+          sbom: true
           cache-from: type=gha,scope=sandbox-${{ matrix.flavor }}
           cache-to: type=gha,mode=max,scope=sandbox-${{ matrix.flavor }}
 
@@ -133,7 +139,12 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64
           push: false
+          load: true
+          tags: ai-terminal:pr-scan
           cache-from: type=gha,scope=app
+      - name: Scan image
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.1@sha256:ab70a02200597efa04748f210f793936eb647cbcdb0ea69cc30b226d6f5a22c7 image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed ai-terminal:pr-scan
 
   sandbox-pr:
     name: Sandbox image (${{ matrix.flavor }}, PR build only)
@@ -156,4 +167,9 @@ jobs:
           file: ./images/${{ matrix.flavor }}.Dockerfile
           platforms: linux/amd64
           push: false
+          load: true
+          tags: ai-terminal-sandbox:pr-scan-${{ matrix.flavor }}
           cache-from: type=gha,scope=sandbox-${{ matrix.flavor }}
+      - name: Scan image
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.1@sha256:ab70a02200597efa04748f210f793936eb647cbcdb0ea69cc30b226d6f5a22c7 image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed ai-terminal-sandbox:pr-scan-${{ matrix.flavor }}

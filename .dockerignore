@@ -9,10 +9,15 @@ deploy/data
 tmp
 
 # Local secrets and environment files
-.env
-.env.*
-*.pem
-*.key
-*.crt
-*.p12
-*.pfx
+**/.env
+**/.env.*
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db-journal
+**/*.pem
+**/*.key
+**/*.crt
+**/*.p12
+**/*.pfx
+!**/.env.example

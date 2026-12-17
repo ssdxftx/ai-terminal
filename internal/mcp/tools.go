@@ -162,6 +162,8 @@ func (s *Server) toolError(action string, err error) *mcp.CallToolResult {
 		return mcp.NewToolResultError("temporary access is disabled")
 	case errors.Is(err, sandbox.ErrSignatureInvalid):
 		return mcp.NewToolResultError("invalid or expired signature")
+	case errors.Is(err, sandbox.ErrUserLifecycle):
+		return mcp.NewToolResultError("account is being modified; retry shortly")
 	}
 	slog.Warn("mcp tool failed", "action", action, "err", err)
 	return mcp.NewToolResultError(action)
@@ -282,7 +284,7 @@ func (s *Server) handleJobKill(ctx context.Context, req mcp.CallToolRequest) (*m
 
 func (s *Server) handleFSList(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	path := req.GetString("path", "/")
-	entries, truncated, err := s.mgr.ListDir(path)
+	entries, truncated, err := s.mgr.ListDirContext(ctx, path)
 	if err != nil {
 		return s.toolError("list failed", err), nil
 	}
@@ -309,7 +311,7 @@ func (s *Server) handleFSRead(ctx context.Context, req mcp.CallToolRequest) (*mc
 		return mcp.NewToolResultError("path is required"), nil
 	}
 	maxBytes := int64(req.GetFloat("max_bytes", 256*1024))
-	content, truncated, size, err := s.mgr.ReadFile(path, maxBytes)
+	content, truncated, size, err := s.mgr.ReadFileContext(ctx, path, maxBytes)
 	if err != nil {
 		return s.toolError("read failed", err), nil
 	}
@@ -355,7 +357,7 @@ func (s *Server) handleFSWrite(ctx context.Context, req mcp.CallToolRequest) (*m
 	if err != nil {
 		return mcp.NewToolResultError("content is required"), nil
 	}
-	if err := s.mgr.WriteFile(path, content); err != nil {
+	if err := s.mgr.WriteFileContext(ctx, path, content); err != nil {
 		return s.toolError("write failed", err), nil
 	}
 	return mcp.NewToolResultText(fmt.Sprintf("wrote %d bytes to %s", len(content), path)), nil
@@ -374,7 +376,7 @@ func (s *Server) handleFSEdit(ctx context.Context, req mcp.CallToolRequest) (*mc
 	if err != nil {
 		return mcp.NewToolResultError("new_string is required"), nil
 	}
-	count, err := s.mgr.EditFile(path, oldStr, newStr, req.GetBool("replace_all", false))
+	count, err := s.mgr.EditFileContext(ctx, path, oldStr, newStr, req.GetBool("replace_all", false))
 	if err != nil {
 		return s.toolError("edit failed", err), nil
 	}
@@ -390,17 +392,18 @@ func (s *Server) handleFSMove(ctx context.Context, req mcp.CallToolRequest) (*mc
 	if err != nil {
 		return mcp.NewToolResultError("destination is required"), nil
 	}
-	if info, statErr := s.mgr.Stat(dst); statErr == nil {
-		key := KeyFromContext(ctx)
-		if key == nil || !perm.Has(key.Permissions, perm.FSWrite) {
-			return mcp.NewToolResultError("overwriting an existing path requires fs_write permission"), nil
-		}
-		_ = info
-	} else if !errors.Is(statErr, sandbox.ErrNotExist) {
-		return s.toolError("move failed", statErr), nil
+	key := KeyFromContext(ctx)
+	canOverwrite := key != nil && perm.Has(key.Permissions, perm.FSWrite)
+	var moveErr error
+	if canOverwrite {
+		moveErr = s.mgr.MoveFileContext(ctx, src, dst)
+	} else {
+		// Use RENAME_NOREPLACE so a target created between the permission
+		// check and the rename cannot be overwritten without fs_write.
+		moveErr = s.mgr.MoveFileNoReplaceContext(ctx, src, dst)
 	}
-	if err := s.mgr.MoveFile(src, dst); err != nil {
-		return s.toolError("move failed", err), nil
+	if moveErr != nil {
+		return s.toolError("move failed", moveErr), nil
 	}
 	return mcp.NewToolResultText(fmt.Sprintf("moved %s -> %s", src, dst)), nil
 }
@@ -427,7 +430,7 @@ func (s *Server) handleUploadURL(ctx context.Context, req mcp.CallToolRequest) (
 	}
 	action := "up"
 	mode := ""
-	if info, statErr := s.mgr.Stat(path); statErr == nil {
+	if info, statErr := s.mgr.StatContext(ctx, path); statErr == nil {
 		if info.IsDir {
 			return mcp.NewToolResultError("path is a directory"), nil
 		}
@@ -546,7 +549,7 @@ func (s *Server) handlePreviewSiteURL(ctx context.Context, req mcp.CallToolReque
 	if err != nil {
 		return mcp.NewToolResultError("invalid path"), nil
 	}
-	info, err := s.mgr.Stat(path)
+	info, err := s.mgr.StatContext(ctx, path)
 	if err != nil || !info.IsDir {
 		return mcp.NewToolResultError("path must be a directory"), nil
 	}
@@ -561,7 +564,7 @@ func (s *Server) handlePreviewSiteURL(ctx context.Context, req mcp.CallToolReque
 	link := "/preview-site/" + token + "/"
 	var b strings.Builder
 	fmt.Fprintf(&b, "Preview site: GET %s\n", s.absoluteURL(ctx, req, link))
-	if _, err := s.mgr.Stat(strings.TrimSuffix(path, "/") + "/index.html"); err != nil {
+	if _, err := s.mgr.StatContext(ctx, strings.TrimSuffix(path, "/")+"/index.html"); err != nil {
 		b.WriteString("warning: index.html not found; the site root will return 404\n")
 	}
 	fmt.Fprintf(&b, "Expires at: %s\n", time.Unix(exp, 0).UTC().Format(time.RFC3339))
@@ -593,6 +596,12 @@ func (s *Server) handleContainerMetrics(ctx context.Context, req mcp.CallToolReq
 	if err != nil {
 		return s.toolError("metrics failed", err), nil
 	}
+	if st.Scope == "host" && !s.keyIsAdminNow(KeyFromContext(ctx)) {
+		// Local mode reports host-wide CPU, memory and network counters.
+		// Those describe the control host rather than this key's sandbox, so
+		// keep them behind container_reset's administrator requirement.
+		return mcp.NewToolResultError("host-wide metrics require an administrator key"), nil
+	}
 	var b strings.Builder
 	if st.Scope != "" {
 		fmt.Fprintf(&b, "scope: %s\n", st.Scope)
@@ -617,15 +626,37 @@ func formatBytes(n int64) string {
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
+func (s *Server) containerResetAllowed(ctx context.Context) bool {
+	key := KeyFromContext(ctx)
+	if key == nil || !perm.Has(key.Permissions, perm.ContainerReset) {
+		return false
+	}
+	current, err := s.store.GetKeyForCall(key.ID)
+	if err != nil || !current.Enabled || current.UserID != key.UserID ||
+		key.KeyHash == "" || current.KeyHash != key.KeyHash {
+		return false
+	}
+	if !perm.Has(current.Permissions, perm.ContainerReset) {
+		return false
+	}
+	return s.keyIsAdminNow(current)
+}
+
 func (s *Server) handleContainerReset(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if !s.keyIsAdminNow(KeyFromContext(ctx)) {
+	if !s.containerResetAllowed(ctx) {
 		return mcp.NewToolResultError("container_reset requires an administrator key"), nil
 	}
 	wipe := req.GetBool("wipe_workspace", false)
-	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 9*time.Minute)
+	opCtx, cancel := context.WithTimeout(ctx, 9*time.Minute)
 	defer cancel()
 	unlock := s.mgr.LockAdminOps()
 	defer unlock()
+	if err := opCtx.Err(); err != nil {
+		return mcp.NewToolResultError("reset canceled"), nil
+	}
+	if !s.containerResetAllowed(opCtx) {
+		return mcp.NewToolResultError("container_reset requires an administrator key"), nil
+	}
 	if err := s.mgr.Reset(opCtx, wipe); err != nil {
 		return s.toolError("reset failed", err), nil
 	}
@@ -665,7 +696,7 @@ func toolTimeout(req mcp.CallToolRequest) time.Duration {
 	}
 	d := time.Duration(secs * float64(time.Second))
 	if d <= 0 {
-		return time.Hour
+		return time.Millisecond
 	}
 	return d
 }

@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -61,6 +62,42 @@ func TestNestedMountTargets(t *testing.T) {
 	}
 }
 
+func TestMountBoundaryTargetResolvesIntermediateSymlink(t *testing.T) {
+	dir := t.TempDir()
+	canonicalRoot := canonicalMountPath(dir)
+	secret := filepath.Join(canonicalRoot, "secret")
+	if err := os.Mkdir(secret, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("secret", filepath.Join(canonicalRoot, "link")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	mounts := map[string]struct{}{secret: {}}
+	target, err := canonicalEntryPath(canonicalRoot, "link/file.txt")
+	if err != nil {
+		t.Fatalf("target: %v", err)
+	}
+	if target != filepath.Join(secret, "file.txt") {
+		t.Fatalf("target = %q, want %q", target, filepath.Join(secret, "file.txt"))
+	}
+	if !mountWithinCanonical(mounts, canonicalRoot, target) {
+		t.Fatal("resolved target should be inside the nested mount")
+	}
+	if _, err := mountBoundaryTarget(mounts, canonicalRoot, "link/file.txt", false); !errors.Is(err, ErrCrossDevice) {
+		t.Fatalf("err = %v, want ErrCrossDevice", err)
+	}
+	if _, err := mountBoundaryTarget(mounts, canonicalRoot, "link/file.txt", true); !errors.Is(err, ErrCrossDevice) {
+		t.Fatalf("subtree err = %v, want ErrCrossDevice", err)
+	}
+	finalLink, err := mountBoundaryTarget(mounts, canonicalRoot, "link", false)
+	if err != nil {
+		t.Fatalf("final symlink: %v", err)
+	}
+	if finalLink != filepath.Join(canonicalRoot, "link") {
+		t.Fatalf("final symlink target = %q", finalLink)
+	}
+}
+
 func TestCanonicalMountPathResolvesExistingPrefix(t *testing.T) {
 	dir := t.TempDir()
 	real := filepath.Join(dir, "real")
@@ -75,5 +112,25 @@ func TestCanonicalMountPathResolvesExistingPrefix(t *testing.T) {
 	want := filepath.Join(real, "missing", "file.txt")
 	if got != want {
 		t.Fatalf("canonicalMountPath = %q, want %q", got, want)
+	}
+}
+
+func TestResolvedMountBoundaryCatchesFinalSymlink(t *testing.T) {
+	dir := t.TempDir()
+	canonicalRoot := canonicalMountPath(dir)
+	shared := filepath.Join(canonicalRoot, "shared")
+	if err := os.Mkdir(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("shared", filepath.Join(canonicalRoot, "link")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	mounts := map[string]struct{}{shared: {}}
+	target := resolvedMountBoundaryTarget(canonicalRoot, "link")
+	if target != shared {
+		t.Fatalf("target = %q, want %q", target, shared)
+	}
+	if !mountWithinCanonical(mounts, canonicalRoot, target) {
+		t.Fatal("final symlink into nested mount was not detected")
 	}
 }

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"time"
 	"unicode/utf8"
 )
@@ -40,18 +41,42 @@ func truncateBytes(s string, n int) string {
 	return s[:cut]
 }
 
-// DeleteAuditBefore removes audit rows older than the given unix time.
+// DeleteAuditBefore removes audit rows older than the given unix time in
+// bounded batches so a large retention purge cannot hold the SQLite writer for
+// an unbounded time.
 func (s *Store) DeleteAuditBefore(cutoff int64) (int64, error) {
-	res, err := s.db.Exec(`DELETE FROM audit_logs WHERE created_at < ?`, cutoff)
-	if err != nil {
-		return 0, err
+	return s.DeleteAuditBeforeContext(context.Background(), cutoff)
+}
+
+// DeleteAuditBeforeContext removes old audit rows in bounded batches and stops
+// promptly when ctx is canceled during shutdown.
+func (s *Store) DeleteAuditBeforeContext(ctx context.Context, cutoff int64) (int64, error) {
+	var total int64
+	for i := 0; i < 1000; i++ {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		res, err := s.db.ExecContext(ctx, `DELETE FROM audit_logs WHERE id IN (
+			SELECT id FROM audit_logs WHERE created_at < ? ORDER BY id LIMIT 1000)`, cutoff)
+		if err != nil {
+			return total, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n < 1000 {
+			break
+		}
 	}
-	return res.RowsAffected()
+	return total, nil
 }
 
 // ListAuditBefore returns events older than beforeID using keyset pagination.
 func (s *Store) ListAuditBefore(beforeID int64, limit int) ([]*AuditLog, error) {
-	if limit <= 0 || limit > 500 {
+	// Callers use limit+1 as a has-more probe, so allow up to 1001 here.
+	if limit <= 0 || limit > 1001 {
 		limit = 100
 	}
 	rows, err := s.db.Query(`SELECT id, user_id, key_id, action, detail, ip, created_at
@@ -73,7 +98,7 @@ func (s *Store) ListAuditBefore(beforeID int64, limit int) ([]*AuditLog, error) 
 
 // ListAudit returns the most recent events.
 func (s *Store) ListAudit(limit, offset int) ([]*AuditLog, error) {
-	if limit <= 0 || limit > 500 {
+	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
 	if offset < 0 {

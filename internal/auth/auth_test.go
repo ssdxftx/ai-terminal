@@ -81,3 +81,9 @@ func TestSessionToken(t *testing.T) {
 		t.Fatal("session hash mismatch")
 	}
 }
+
+func TestRandomIDRejectsNegativeSize(t *testing.T) {
+	if _, err := RandomID(-1); err == nil {
+		t.Fatal("negative size should fail")
+	}
+}

@@ -195,3 +195,97 @@ func TestCannotDemoteLastAdmin(t *testing.T) {
 		t.Fatalf("status = %d, want 400", resp.StatusCode)
 	}
 }
+
+func TestCSRFEndpointIssuesUsableToken(t *testing.T) {
+	env := newTestEnv(t)
+	var out struct {
+		Token string `json:"csrf_token"`
+	}
+	resp := env.do(t, "GET", "/api/csrf", nil, &out)
+	if resp.StatusCode != http.StatusOK || out.Token == "" {
+		t.Fatalf("csrf endpoint status=%d token=%q", resp.StatusCode, out.Token)
+	}
+	env.csrf = out.Token
+	resp = env.do(t, "POST", "/api/register", map[string]string{"username": "admin", "password": "password123"}, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register with csrf token status = %d", resp.StatusCode)
+	}
+}
+
+func TestPermissionsHideContainerResetForNonAdmin(t *testing.T) {
+	env := newTestEnv(t)
+	env.do(t, "POST", "/api/register", map[string]string{"username": "admin", "password": "password123"}, nil)
+	var admin struct {
+		Permissions []perm.Definition `json:"permissions"`
+	}
+	env.do(t, "GET", "/api/permissions", nil, &admin)
+	found := false
+	for _, def := range admin.Permissions {
+		if def.Bit == perm.ContainerReset {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("admin permissions do not include container_reset")
+	}
+	env.do(t, "POST", "/api/register", map[string]string{"username": "bob", "password": "password123"}, nil)
+	var user struct {
+		Permissions []perm.Definition `json:"permissions"`
+	}
+	env.do(t, "GET", "/api/permissions", nil, &user)
+	for _, def := range user.Permissions {
+		if def.Bit == perm.ContainerReset {
+			t.Fatal("non-admin permissions include container_reset")
+		}
+	}
+}
+
+func TestDecodeJSONRejectsTrailingValue(t *testing.T) {
+	env := newTestEnv(t)
+	req, err := http.NewRequest("POST", env.srv.URL+"/api/login", strings.NewReader(`{"username":"a","password":"b"}{"x":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-CSRF-Token", env.csrf)
+	resp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestPreviewSiteDirectoryRedirect(t *testing.T) {
+	env := newTestEnv(t)
+	site := filepath.Join(env.cfg.SandboxWorkspace, "site")
+	if err := os.MkdirAll(filepath.Join(site, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(site, "sub", "index.html"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := env.mgr.SignSite("site", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{
+		Jar: env.client.Jar,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Get(env.srv.URL + "/preview-site/" + token + "/sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want 302", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Location"); got != "/preview-site/"+token+"/sub/" {
+		t.Fatalf("location = %q", got)
+	}
+}

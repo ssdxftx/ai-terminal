@@ -36,7 +36,8 @@ func (s *Store) UpsertSandbox(m *SandboxMeta) error {
 	_, err := s.db.Exec(`INSERT INTO sandbox_meta(id, image, network_mode, container_id, status, created_at, last_used_at)
 		VALUES(?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET image=excluded.image, network_mode=excluded.network_mode,
-		container_id=excluded.container_id, status=excluded.status, last_used_at=excluded.last_used_at`,
+		container_id=excluded.container_id, status=excluded.status, created_at=excluded.created_at,
+		last_used_at=excluded.last_used_at`,
 		m.ID, m.Image, m.NetworkMode, m.ContainerID, m.Status, m.CreatedAt, m.LastUsedAt)
 	return err
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -44,7 +45,7 @@ func TestUsers(t *testing.T) {
 		t.Fatalf("create second admin: %v", err)
 	}
 	role := "user"
-	if ok, err := s.UpdateUserAtomic(u.ID, &role, nil, false); err != nil || !ok {
+	if ok, err := s.UpdateUserAtomic(u.ID, &role, nil, nil, false); err != nil || !ok {
 		t.Fatalf("role: ok=%v err=%v", ok, err)
 	}
 	admins, _ = s.CountAdmins()
@@ -77,6 +78,51 @@ func TestSessions(t *testing.T) {
 	}
 	if _, err := s.GetSession("hash1"); err != ErrNotFound {
 		t.Fatal("session should be deleted")
+	}
+}
+
+func TestPasswordChangeRequiresCurrentHash(t *testing.T) {
+	s := openTest(t)
+	u, err := s.CreateUser("u", "old-hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ChangePasswordAtomic(u.ID, "stale-hash", "attacker-hash", "session-a", time.Now().Add(time.Hour).Unix()); !errors.Is(err, ErrCredentialChanged) {
+		t.Fatalf("err = %v, want ErrCredentialChanged", err)
+	}
+	got, err := s.GetUserByID(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PasswordHash != "old-hash" {
+		t.Fatalf("password changed after stale update: %q", got.PasswordHash)
+	}
+	if err := s.ChangePasswordAtomic(u.ID, "old-hash", "new-hash", "session-b", time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetSession("session-b"); err != nil {
+		t.Fatalf("replacement session missing: %v", err)
+	}
+}
+
+func TestAdminResetRejectsStaleExpectedHash(t *testing.T) {
+	s := openTest(t)
+	u, err := s.CreateUser("u", "old-hash", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := "old-hash"
+	fresh := "new-hash"
+	if ok, err := s.UpdateUserAtomic(u.ID, nil, &fresh, &stale, true); err != nil || !ok {
+		t.Fatalf("reset: ok=%v err=%v", ok, err)
+	}
+	replacement := "attacker-hash"
+	if ok, err := s.UpdateUserAtomic(u.ID, nil, &replacement, &stale, true); !errors.Is(err, ErrCredentialChanged) || ok {
+		t.Fatalf("stale reset: ok=%v err=%v, want ErrCredentialChanged", ok, err)
+	}
+	got, _ := s.GetUserByID(u.ID)
+	if got.PasswordHash != "new-hash" {
+		t.Fatalf("password = %q, want new-hash", got.PasswordHash)
 	}
 }
 
@@ -286,11 +332,11 @@ func TestUpdateUserAtomicCannotDemoteLastAdmin(t *testing.T) {
 	a, _ := s.CreateUser("a", "h", "admin")
 	b, _ := s.CreateUser("b", "h", "admin")
 	role := "user"
-	ok, err := s.UpdateUserAtomic(a.ID, &role, nil, false)
+	ok, err := s.UpdateUserAtomic(a.ID, &role, nil, nil, false)
 	if err != nil || !ok {
 		t.Fatalf("first demotion: ok=%v err=%v", ok, err)
 	}
-	ok, err = s.UpdateUserAtomic(b.ID, &role, nil, false)
+	ok, err = s.UpdateUserAtomic(b.ID, &role, nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,5 +396,77 @@ func TestCreateSessionForPasswordRejectsStaleHash(t *testing.T) {
 	}
 	if err := s.CreateSessionForPassword("session2", u.ID, "hash-old", time.Hour); err != nil {
 		t.Fatalf("valid hash: %v", err)
+	}
+}
+
+func TestListExcessFinishedJobsForUser(t *testing.T) {
+	s := openTest(t)
+	u, err := s.CreateUser("history", "h", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		id := "job-" + strconv.Itoa(i)
+		if err := s.CreateJob(id, "default", "true", int64(i), JobOwner{UserID: &u.ID}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.SetJobFinished(id, "finished", 0, int64(100+i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := s.ListExcessFinishedJobsForUser(u.ID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 4 {
+		t.Fatalf("excess ids = %d, want 4", len(ids))
+	}
+	for _, id := range ids {
+		if id == "job-5" || id == "job-4" {
+			t.Fatalf("newest job %s returned as excess", id)
+		}
+	}
+}
+
+func TestDatabaseFilesCreatedPrivateUnderLocalUmask(t *testing.T) {
+	old := syscall.Umask(0o007)
+	defer syscall.Umask(old)
+	path := filepath.Join(t.TempDir(), "test.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.CreateUser("umask", "hash", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode = %v, want 0600", p, info.Mode().Perm())
+		}
+	}
+}
+
+func TestListAuditBeforeAllowsLargeProbeLimit(t *testing.T) {
+	s := openTest(t)
+	for i := 0; i < 105; i++ {
+		if err := s.AddAudit(nil, nil, "bulk", strconv.Itoa(i), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	latest, err := s.ListAudit(1, 0)
+	if err != nil || len(latest) != 1 {
+		t.Fatalf("latest = %v, %v", latest, err)
+	}
+	logs, err := s.ListAuditBefore(latest[0].ID+1, 501)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) != 105 {
+		t.Fatalf("keyset probe returned %d rows, want 105", len(logs))
 	}
 }

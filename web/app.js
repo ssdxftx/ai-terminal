@@ -5,9 +5,19 @@ const state = {
   isAdmin: false,
   permissions: [],
   view: "dashboard",
+  viewToken: {},
   expandedJobs: new Set(),
+  jobOutputs: {},
+  jobOutputStatus: {},
+  jobsSignature: "",
   jobsTimer: null,
+  jobsLoading: false,
   auditLogs: [],
+  auditLoading: false,
+  users: [],
+  usersMore: false,
+  usersLoading: false,
+  usersNextBefore: 0,
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -91,10 +101,11 @@ function toast(msg, type) {
   }, 3200);
 }
 
-async function api(path, opts) {
+async function api(path, opts, csrfRetry = false) {
   const options = Object.assign({ credentials: "same-origin", headers: {} }, opts || {});
   const method = (options.method || "GET").toUpperCase();
-  if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+  const mutating = ["POST", "PUT", "PATCH", "DELETE"].includes(method);
+  if (mutating) {
     const token = getCookie("at_csrf");
     if (token) options.headers["X-CSRF-Token"] = token;
   }
@@ -115,9 +126,34 @@ async function api(path, opts) {
       }
     }
     if (!res.ok) {
+      if (res.status === 403 && mutating && !csrfRetry && path !== "/api/csrf") {
+        try {
+          const refreshed = await fetch("/api/csrf", { credentials: "same-origin" });
+          if (refreshed.ok) {
+            const info = await refreshed.json().catch(() => null);
+            const token = getCookie("at_csrf") || (info && info.csrf_token) || "";
+            if (token) {
+              options.headers = Object.assign({}, options.headers, { "X-CSRF-Token": token });
+              return api(path, options, true);
+            }
+          }
+        } catch (_) {}
+      }
       if (res.status === 401 && path !== "/api/login" && path !== "/api/register") {
         state.user = null;
         state.isAdmin = false;
+        state.permissions = [];
+        state.expandedJobs = new Set();
+        state.jobOutputs = {};
+        state.jobOutputStatus = {};
+        state.jobsSignature = "";
+        state.auditLogs = [];
+        state.auditLoading = false;
+        state.users = [];
+        state.usersMore = false;
+        state.usersLoading = false;
+        state.usersNextBefore = 0;
+        state.viewToken = {};
         if (state.jobsTimer) {
           clearInterval(state.jobsTimer);
           state.jobsTimer = null;
@@ -127,6 +163,7 @@ async function api(path, opts) {
       const msg = (data && (data.error || data.message)) || `请求失败 (${res.status})`;
       const err = new Error(msg);
       err.status = res.status;
+      err.data = data;
       throw err;
     }
     return data;
@@ -256,6 +293,10 @@ function animateIn() {
   animateIn._t = setTimeout(() => c.classList.remove("view-enter"), 900);
 }
 
+function viewActive(token) {
+  return token === state.viewToken;
+}
+
 function loadView() {
   const fn = {
     dashboard: renderDashboard,
@@ -267,17 +308,20 @@ function loadView() {
     settings: renderSettings,
   }[state.view];
   if (!fn) return;
-  const view = state.view;
+  const token = {};
+  state.viewToken = token;
   const timer = setTimeout(() => {
-    if (state.view === view) showSkeleton();
+    if (viewActive(token)) showSkeleton();
   }, 120);
   fn()
     .then(() => {
       clearTimeout(timer);
+      if (!viewActive(token)) return;
       animateIn();
     })
     .catch((e) => {
       clearTimeout(timer);
+      if (!viewActive(token)) return;
       toast(e.message, "err");
       $("#content").innerHTML = `<div class="card empty">${esc(e.message)}</div>`;
     });
@@ -343,7 +387,7 @@ function bindGlobal() {
     const title = $("#auth-title");
     const sub = $("#auth-sub");
     if (title) title.textContent = showingRegister ? "创建账号" : "登录";
-    if (sub) sub.textContent = showingRegister ? "首个注册用户将自动成为管理员。" : "使用账号密码进入控制台。";
+    if (sub) sub.textContent = showingRegister ? "首个注册用户需要初始化令牌并成为管理员；仅显式开启本地回环调试时可免令牌。" : "使用账号密码进入控制台。";
   });
 }
 
@@ -408,6 +452,7 @@ function confirmDialog(title, text, danger) {
 
 /* ---------------- dashboard ---------------- */
 async function renderDashboard() {
+  const token = state.viewToken;
   const d = await api("/api/dashboard");
   const sb = d.sandbox;
   const running = sb.running;
@@ -432,6 +477,7 @@ async function renderDashboard() {
         .join("")
     : '<tr><td colspan="5" class="empty">暂无后台任务</td></tr>';
 
+  if (!viewActive(token)) return;
   $("#content").innerHTML = `
     <div class="page-head">
       <div>
@@ -558,7 +604,9 @@ async function renderDashboard() {
       toast(e.message, "err");
     }
   });
-  $("#net-btn").addEventListener("click", async () => {
+  const netBtn = $("#net-btn");
+  if (!netBtn) return;
+  netBtn.addEventListener("click", async () => {
     const mode = $("#net-select").value;
     const ok = await confirmDialog("切换网络", `将按 ${mode} 模式重建容器，确定继续？`, false);
     if (!ok) return;
@@ -594,6 +642,7 @@ async function loadPermissions() {
 
 /* ---------------- keys ---------------- */
 async function renderKeys() {
+  const token = state.viewToken;
   const [permList, data] = await Promise.all([loadPermissions(), api("/api/keys")]);
   const keys = data.keys || [];
   const origin = location.origin;
@@ -647,6 +696,7 @@ async function renderKeys() {
         .join("")
     : '<div class="card empty">还没有 MCP 密钥，创建一个开始使用。</div>';
 
+  if (!viewActive(token)) return;
   $("#content").innerHTML = `
     <div class="page-head">
       <h2>MCP 密钥</h2>
@@ -681,7 +731,7 @@ async function renderKeys() {
     try {
       const res = await api("/api/keys", { method: "POST", body: { name, permissions } });
       toast("密钥已创建", "ok");
-      renderKeys();
+      refreshKeysIfActive();
       showSecretModal(res.secret, `新建密钥「${name}」`);
     } catch (e) {
       toast(e.message, "err");
@@ -697,7 +747,7 @@ async function renderKeys() {
       if (action === "toggle") {
         const enabled = btn.dataset.enabled === "1";
         await api(`/api/keys/${id}`, { method: "PATCH", body: { enabled: !enabled } });
-        renderKeys();
+        refreshKeysIfActive();
       } else if (action === "rename") {
         const card = btn.closest(".key-card");
         const current = card.querySelector(".name").textContent;
@@ -719,7 +769,7 @@ async function renderKeys() {
                   await api(`/api/keys/${id}`, { method: "PATCH", body: { name: value } });
                   toast("已重命名", "ok");
                   closeModal(b);
-                  renderKeys();
+                  refreshKeysIfActive();
                 } catch (err) {
                   toast(err.message, "err");
                 }
@@ -733,14 +783,14 @@ async function renderKeys() {
         if (!ok) return;
         const res = await api(`/api/keys/${id}/rotate`, { method: "POST" });
         toast("密钥已重新生成", "ok");
-        renderKeys();
+        refreshKeysIfActive();
         showSecretModal(res.secret, "重新生成的密钥");
       } else if (action === "delete") {
         const ok = await confirmDialog("删除密钥", "删除后使用该密钥的 AI 将立即失去访问权限。", true);
         if (!ok) return;
         await api(`/api/keys/${id}`, { method: "DELETE" });
         toast("已删除", "ok");
-        renderKeys();
+        refreshKeysIfActive();
       } else if (action === "edit") {
         const card = btn.closest(".key-card");
         card.querySelector(".edit-slot").classList.toggle("hidden");
@@ -751,12 +801,16 @@ async function renderKeys() {
         const permissions = Array.from(card.querySelectorAll(".edit-slot input:checked")).map((i) => i.value);
         await api(`/api/keys/${id}`, { method: "PATCH", body: { permissions } });
         toast("权限已更新", "ok");
-        renderKeys();
+        refreshKeysIfActive();
       }
     } catch (err) {
       toast(err.message, "err");
     }
   });
+}
+
+function refreshKeysIfActive() {
+  if (state.view === "keys") renderKeys().catch((e) => toast(e.message, "err"));
 }
 
 function permLabel(key) {
@@ -823,13 +877,40 @@ async function copyText(text) {
 
 /* ---------------- jobs ---------------- */
 async function renderJobs() {
-  const d = await api("/api/jobs");
+  const token = state.viewToken;
+  const d = await api("/api/jobs?include_output=0");
   const jobs = d.jobs || [];
+  for (const j of jobs) {
+    if (!state.expandedJobs.has(j.id)) continue;
+    const cached = Object.prototype.hasOwnProperty.call(state.jobOutputs, j.id);
+    if (cached && state.jobOutputStatus[j.id] === j.status && j.status !== "running") continue;
+    try {
+      const detail = await api(`/api/jobs/${encodeURIComponent(j.id)}`);
+      state.jobOutputs[j.id] = (detail.job && detail.job.output) || "";
+      state.jobOutputStatus[j.id] = (detail.job && detail.job.status) || j.status;
+    } catch (_) {}
+  }
+  const sig =
+    JSON.stringify(jobs.map((j) => [j.id, j.command, j.status, j.exit_code, j.created_at, j.finished_at])) +
+    "|" +
+    Array.from(state.expandedJobs)
+      .sort()
+      .map((id) => id + ":" + (state.jobOutputs[id] || ""))
+      .join(",");
+  if (!viewActive(token)) return;
+  if (state.jobsSignature === sig && $("#jobs-body")) {
+    armJobsTimer();
+    return;
+  }
+  state.jobsSignature = sig;
   const rows = jobs.length
     ? jobs
         .map((j) => {
           const open = state.expandedJobs.has(j.id);
-          return `<tr class="job-row" data-id="${j.id}">
+          const output = Object.prototype.hasOwnProperty.call(state.jobOutputs, j.id)
+            ? state.jobOutputs[j.id] || "(无输出)"
+            : "点击加载输出";
+          return `<tr class="job-row" data-id="${esc(j.id)}">
               <td class="mono">${esc(j.id)}</td>
               <td class="mono">${esc(truncate(j.command, 60))}</td>
               <td>${jobPill(j.status)}</td>
@@ -839,7 +920,7 @@ async function renderJobs() {
             </tr>
             ${
               open
-                ? `<tr><td colspan="6"><pre class="code">${esc(j.output || "(无输出)")}</pre></td></tr>`
+                ? `<tr><td colspan="6"><pre class="code">${esc(output)}</pre></td></tr>`
                 : ""
             }`;
         })
@@ -855,7 +936,7 @@ async function renderJobs() {
     <div class="table-wrap">
       <table>
         <thead><tr><th>ID</th><th>命令</th><th>状态</th><th>退出码</th><th>创建时间</th><th></th></tr></thead>
-        <tbody>${rows}</tbody>
+        <tbody id="jobs-body">${rows}</tbody>
       </table>
     </div>
   `;
@@ -868,7 +949,8 @@ async function renderJobs() {
       try {
         const res = await api("/api/jobs/cleanup", { method: "POST" });
         toast(`已清理 ${res.removed} 条任务`, "ok");
-        renderJobs();
+        state.jobsSignature = "";
+        if (state.view === "jobs") renderJobs().catch((e) => toast(e.message, "err"));
       } catch (e) {
         toast(e.message, "err");
       }
@@ -877,24 +959,49 @@ async function renderJobs() {
 
   $("#content").querySelectorAll(".job-row").forEach((row) => {
     row.style.cursor = "pointer";
-    row.addEventListener("click", () => {
+    row.addEventListener("click", async () => {
       const id = row.dataset.id;
-      if (state.expandedJobs.has(id)) state.expandedJobs.delete(id);
-      else state.expandedJobs.add(id);
-      renderJobs().catch((e) => toast(e.message, "err"));
+      if (state.expandedJobs.has(id)) {
+        state.expandedJobs.delete(id);
+      } else {
+        state.expandedJobs.add(id);
+        if (!Object.prototype.hasOwnProperty.call(state.jobOutputs, id) || state.jobOutputStatus[id] === "running") {
+          try {
+            const detail = await api(`/api/jobs/${encodeURIComponent(id)}`);
+            state.jobOutputs[id] = (detail.job && detail.job.output) || "";
+            state.jobOutputStatus[id] = (detail.job && detail.job.status) || "";
+          } catch (e) {
+            state.expandedJobs.delete(id);
+            toast(e.message, "err");
+          }
+        }
+      }
+      state.jobsSignature = "";
+      if (state.view === "jobs") renderJobs().catch((e) => toast(e.message, "err"));
     });
   });
 
+  armJobsTimer();
+}
+
+function armJobsTimer() {
   if (state.jobsTimer) clearInterval(state.jobsTimer);
   state.jobsTimer = setInterval(() => {
-    if (state.view !== "jobs") return;
-    renderJobs().catch(() => {});
+    if (state.view !== "jobs" || state.jobsLoading || document.hidden || !$("#jobs-body")) return;
+    state.jobsLoading = true;
+    renderJobs()
+      .catch(() => {})
+      .finally(() => {
+        state.jobsLoading = false;
+      });
   }, 6000);
 }
 
 /* ---------------- users ---------------- */
 async function renderAccount() {
+  const token = state.viewToken;
   const u = state.user;
+  if (!viewActive(token)) return;
   $("#content").innerHTML = `
     <div class="page-head">
       <h2>账号</h2>
@@ -939,6 +1046,11 @@ async function renderAccount() {
       $("#pw-new").value = "";
       $("#pw-confirm").value = "";
     } catch (e) {
+      if (e.data && e.data.changed) {
+        $("#pw-current").value = "";
+        $("#pw-new").value = "";
+        $("#pw-confirm").value = "";
+      }
       toast(e.message, "err");
     }
   });
@@ -949,21 +1061,60 @@ async function renderAccount() {
       await api("/api/logout-all", { method: "POST" });
       location.reload();
     } catch (e) {
+      if (e.data && e.data.logged_out) {
+        location.reload();
+        return;
+      }
       toast(e.message, "err");
     }
   });
 }
 
 async function renderUsers() {
-  const d = await api("/api/users");
-  const users = d.users || [];
-  const rows = users
-    .map((u) => {
-      const self = state.user && u.id === state.user.id;
-      const reset = self
-        ? '<span class="muted">请在账号页修改</span>'
-        : `<button class="btn btn-sm" data-reset="${u.id}" data-name="${esc(u.username)}">重置密码</button>`;
-      return `<tr>
+  state.users = [];
+  await loadUsersPage(true);
+}
+
+async function loadUsersPage(reset) {
+  if (state.usersLoading && !reset) return;
+  state.usersLoading = true;
+  try {
+    const token = state.viewToken;
+    let url = "/api/users?limit=100";
+    if (!reset) {
+      const before = state.usersNextBefore || (state.users.length ? state.users[0].id : 0);
+      if (before) url += `&before_id=${encodeURIComponent(before)}`;
+    }
+    const d = await api(url);
+    if (!viewActive(token)) return;
+    const page = d.users || [];
+    if (reset) {
+      state.users = page;
+    } else {
+      const seen = new Set(state.users.map((u) => u.id));
+      state.users = page.concat(state.users.filter((u) => !seen.has(u.id)));
+    }
+    state.usersMore = !!d.has_more;
+    state.usersNextBefore = d.next_before_id || (page.length ? page[0].id : 0);
+    drawUsers(token);
+  } finally {
+    state.usersLoading = false;
+  }
+}
+
+function drawUsers(token) {
+  const users = state.users;
+  const rows = users.length
+    ? users
+        .map((u) => {
+          const self = state.user && u.id === state.user.id;
+          const reset = self
+            ? '<span class="muted">请在账号页修改</span>'
+            : `<button class="btn btn-sm" data-reset="${u.id}" data-name="${esc(u.username)}">重置密码</button>`;
+          const remove = self
+            ? ""
+            : `<button class="btn btn-sm btn-danger" data-del="${u.id}" data-name="${esc(u.username)}">删除</button>`;
+          return `<tr>
         <td>${esc(u.id)}</td>
         <td>${esc(u.username)}</td>
         <td>
@@ -974,15 +1125,17 @@ async function renderUsers() {
         </td>
         <td>${fmtTime(u.created_at)}</td>
         <td>${fmtTime(u.last_login_at)}</td>
-        <td>${reset}</td>
+        <td><div class="row">${reset}${remove}</div></td>
       </tr>`;
-    })
-    .join("");
+        })
+        .join("")
+    : '<tr><td colspan="6" class="empty">暂无用户</td></tr>';
 
+  if (!viewActive(token)) return;
   $("#content").innerHTML = `
     <div class="page-head">
       <h2>用户管理</h2>
-      <p>首个注册用户自动成为管理员。管理员可调整角色或重置密码。</p>
+      <p>首个注册管理员需要初始化令牌。管理员可调整角色或重置密码。</p>
     </div>
     <div class="table-wrap">
       <table>
@@ -990,16 +1143,57 @@ async function renderUsers() {
         <tbody>${rows}</tbody>
       </table>
     </div>
+    ${state.usersMore ? '<div class="row end" style="margin-top:12px"><button id="users-more" class="btn">加载更多</button></div>' : ""}
   `;
+
+  const moreBtn = $("#users-more");
+  if (moreBtn) {
+    moreBtn.addEventListener("click", () => {
+      if (state.usersLoading) return;
+      loadUsersPage(false).catch((e) => toast(e.message, "err"));
+    });
+  }
 
   $("#content").querySelectorAll(".role-select").forEach((sel) => {
     sel.addEventListener("change", async () => {
       try {
         await api(`/api/users/${sel.dataset.id}`, { method: "PATCH", body: { role: sel.value } });
+        if (state.user && String(state.user.id) === String(sel.dataset.id)) {
+          state.user.role = sel.value;
+          state.isAdmin = sel.value === "admin";
+          state.permissions = [];
+          if (!state.isAdmin && state.view === "users") {
+            switchView("dashboard");
+          } else {
+            renderNav();
+            loadView();
+          }
+        }
         toast("角色已更新", "ok");
       } catch (e) {
         toast(e.message, "err");
         loadView();
+      }
+    });
+  });
+
+  $("#content").querySelectorAll("button[data-del]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.del;
+      const name = btn.dataset.name;
+      const ok = await confirmDialog("删除用户", `将删除用户「${name}」及其会话和密钥，确定继续？`, true);
+      if (!ok) return;
+      try {
+        await api(`/api/users/${id}`, { method: "DELETE" });
+        toast("用户已删除", "ok");
+        loadView();
+      } catch (e) {
+        if (e.data && e.data.deleted) {
+          toast("用户已删除，但运行时清理未完成", "err");
+          loadView();
+          return;
+        }
+        toast(e.message, "err");
       }
     });
   });
@@ -1028,6 +1222,12 @@ async function renderUsers() {
                 toast("密码已重置", "ok");
                 closeModal(b);
               } catch (e) {
+                if (e.data && e.data.updated) {
+                  closeModal(b);
+                  toast("密码已重置，但运行时清理未完成", "err");
+                  loadView();
+                  return true;
+                }
                 toast(e.message, "err");
               }
               return true;
@@ -1042,22 +1242,34 @@ async function renderUsers() {
 /* ---------------- audit ---------------- */
 async function renderAudit() {
   state.auditLogs = [];
-  await loadAuditPage(true);
+  await loadAuditPage(true, state.viewToken);
 }
 
-async function loadAuditPage(reset) {
-  let url = "/api/audit?limit=100";
-  if (!reset && state.auditLogs.length) {
-    const before = state.auditLogs[state.auditLogs.length - 1].id;
-    url += `&before_id=${encodeURIComponent(before)}`;
+async function loadAuditPage(reset, token) {
+  if (state.auditLoading && !reset) return;
+  state.auditLoading = true;
+  try {
+    let url = "/api/audit?limit=100";
+    if (!reset && state.auditLogs.length) {
+      const before = state.auditLogs[state.auditLogs.length - 1].id;
+      url += `&before_id=${encodeURIComponent(before)}`;
+    }
+    const d = await api(url);
+    if (!viewActive(token)) return;
+    const page = d.logs || [];
+    if (reset) {
+      state.auditLogs = page;
+    } else {
+      const seen = new Set(state.auditLogs.map((l) => l.id));
+      state.auditLogs = state.auditLogs.concat(page.filter((l) => !seen.has(l.id)));
+    }
+    drawAudit(!!d.has_more, token);
+  } finally {
+    state.auditLoading = false;
   }
-  const d = await api(url);
-  const page = d.logs || [];
-  state.auditLogs = reset ? page : state.auditLogs.concat(page);
-  drawAudit(page.length);
 }
 
-function drawAudit(lastPageCount) {
+function drawAudit(hasMore, token) {
   const logs = state.auditLogs;
   const rows = logs.length
     ? logs
@@ -1074,7 +1286,8 @@ function drawAudit(lastPageCount) {
         .join("")
     : '<tr><td colspan="6" class="empty">暂无审计记录</td></tr>';
 
-  const more = lastPageCount >= 100;
+  const more = hasMore;
+  if (!viewActive(token)) return;
   $("#content").innerHTML = `
     <div class="page-head">
       <h2>审计日志</h2>
@@ -1090,24 +1303,31 @@ function drawAudit(lastPageCount) {
   `;
   if (more) {
     $("#audit-more").addEventListener("click", () => {
-      loadAuditPage(false).catch((e) => toast(e.message, "err"));
+      if (state.auditLoading) return;
+      loadAuditPage(false, state.viewToken).catch((e) => toast(e.message, "err"));
     });
   }
 }
 
 /* ---------------- settings ---------------- */
 async function renderSettings() {
+  const token = state.viewToken;
   const d = await api("/api/settings");
-  const ttlOptions = [
+  const ttlPresets = [
     ["1m0s", "1 分钟"],
     ["5m0s", "5 分钟"],
     ["15m0s", "15 分钟"],
     ["1h0m0s", "1 小时"],
     ["6h0m0s", "6 小时"],
     ["24h0m0s", "24 小时"],
-  ]
-    .map(([v, l]) => `<option value="${v}" ${d.access.max_ttl === v ? "selected" : ""}>${l}</option>`)
+  ];
+  if (d.access.max_ttl && !ttlPresets.some(([v]) => v === d.access.max_ttl)) {
+    ttlPresets.unshift([d.access.max_ttl, `${d.access.max_ttl}（当前）`]);
+  }
+  const ttlOptions = ttlPresets
+    .map(([v, l]) => `<option value="${esc(v)}" ${d.access.max_ttl === v ? "selected" : ""}>${esc(l)}</option>`)
     .join("");
+  if (!viewActive(token)) return;
   $("#content").innerHTML = `
     <div class="page-head">
       <h2>设置</h2>
@@ -1119,13 +1339,17 @@ async function renderSettings() {
         <h3>访问控制</h3>
         <label class="check" style="margin-bottom:14px">
           <input id="allow-register" type="checkbox" ${d.allow_register ? "checked" : ""} />
-          <span><span class="t">允许新用户注册</span><div class="d">首个用户始终可注册并成为管理员</div></span>
+          <span><span class="t">允许新用户注册</span><div class="d">首个管理员需要初始化令牌；仅显式开启本地回环调试时可免令牌</div></span>
         </label>
         <div class="row">
-          <select id="settings-network" class="input" style="max-width:160px">
+          ${
+            d.runtime === "local"
+              ? '<span class="d">local 模式固定使用宿主网络，无法切换网络命名空间。</span>'
+              : `<select id="settings-network" class="input" style="max-width:160px">
             <option value="bridge" ${d.network === "bridge" ? "selected" : ""}>联网 bridge</option>
             <option value="none" ${d.network === "none" ? "selected" : ""}>离线 none</option>
-          </select>
+          </select>`
+          }
           <button id="save-settings" class="btn btn-primary">保存</button>
         </div>
       </div>
@@ -1161,7 +1385,7 @@ async function renderSettings() {
   $("#save-settings").addEventListener("click", async () => {
     const body = {
       allow_register: $("#allow-register").checked,
-      network: $("#settings-network").value,
+      network: $("#settings-network") ? $("#settings-network").value : undefined,
       access_enabled: $("#access-enabled").checked,
       access_max_ttl: $("#access-max-ttl").value,
     };
@@ -1170,6 +1394,11 @@ async function renderSettings() {
       toast("设置已保存", "ok");
       loadView();
     } catch (e) {
+      if (e.data && e.data.saved) {
+        toast("其他设置已保存，但网络切换失败", "err");
+        loadView();
+        return;
+      }
       toast(e.message, "err");
     }
   });

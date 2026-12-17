@@ -76,6 +76,9 @@ func CheckPassword(hash, pw string) bool {
 }
 
 func randomBytes(n int) ([]byte, error) {
+	if n < 0 {
+		return nil, errors.New("random byte count must be non-negative")
+	}
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
 		return nil, err

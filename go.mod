@@ -2,6 +2,8 @@ module github.com/ssdxftx/ai-terminal
 
 go 1.26.0
 
+toolchain go1.26.12
+
 require (
 	github.com/docker/docker v28.5.2+incompatible
 	github.com/mark3labs/mcp-go v1.7.0

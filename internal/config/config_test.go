@@ -6,12 +6,27 @@ import (
 	"testing"
 )
 
+func TestMain(m *testing.M) {
+	// Go tests use t.TempDir() below /tmp, which production rejects unless the
+	// operator explicitly opts in.
+	_ = os.Setenv("AT_ALLOW_TMP_DATA", "1")
+	os.Exit(m.Run())
+}
+
 func TestValidateHostDirAllowsUserHome(t *testing.T) {
 	if err := validateHostDir("workspace", "/home/app/ai-terminal/data"); err != nil {
 		t.Fatalf("home path rejected: %v", err)
 	}
 	if err := validateHostDir("workspace", "/root/ai-terminal/data"); err != nil {
 		t.Fatalf("root path rejected: %v", err)
+	}
+}
+
+func TestLoadRejectsLocalRuntimeUnderRoot(t *testing.T) {
+	t.Setenv("AT_DATA_DIR", "/root/ai-terminal-local-test")
+	t.Setenv("AT_SANDBOX_RUNTIME", "local")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected local runtime under /root to be rejected")
 	}
 }
 
@@ -82,6 +97,17 @@ func TestLoadRejectsDataDirSharedRoot(t *testing.T) {
 	t.Setenv("AT_DATA_DIR", "/tmp")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected /tmp data dir to be rejected")
+	}
+}
+
+func TestValidateHostDirRejectsTmpSubdirByDefault(t *testing.T) {
+	t.Setenv("AT_ALLOW_TMP_DATA", "")
+	if err := validateHostDir("workspace", "/tmp/ai-terminal/data"); err == nil {
+		t.Fatal("expected /tmp subdirectory to be rejected")
+	}
+	t.Setenv("AT_ALLOW_TMP_DATA", "1")
+	if err := validateHostDir("workspace", "/tmp/ai-terminal/data"); err != nil {
+		t.Fatalf("explicit tmp permission was ignored: %v", err)
 	}
 }
 
@@ -221,5 +247,89 @@ func TestRestrictDirPreservesSetgid(t *testing.T) {
 	}
 	if info.Mode()&os.ModeSetgid == 0 {
 		t.Fatalf("mode = %v, want setgid preserved", info.Mode())
+	}
+}
+
+func TestLoadDefaultsRegistrationClosedAndLocalProxyUntrusted(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("AT_DATA_DIR", filepath.Join(dir, "data"))
+	t.Setenv("AT_SANDBOX_WORKSPACE", filepath.Join(dir, "data", "workspace"))
+	t.Setenv("AT_RUNTIME_DIR", filepath.Join(dir, "data", "runtime"))
+	t.Setenv("AT_SANDBOX_RUNTIME", "local")
+	t.Setenv("AT_ALLOW_REGISTER", "")
+	t.Setenv("AT_TRUSTED_PROXIES", "placeholder")
+	_ = os.Unsetenv("AT_TRUSTED_PROXIES")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AllowRegister {
+		t.Fatal("registration should be closed by default")
+	}
+	if cfg.TrustedProxies.Trusts("127.0.0.1:1234") {
+		t.Fatal("local mode should not trust loopback forwarding headers by default")
+	}
+}
+
+func TestLoadCanonicalizesSymlinkedDataDir(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.MkdirAll(realDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(realDir, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AT_ALLOW_TMP_DATA", "1")
+	t.Setenv("AT_DATA_DIR", link)
+	t.Setenv("AT_SANDBOX_WORKSPACE", filepath.Join(realDir, "workspace"))
+	t.Setenv("AT_RUNTIME_DIR", filepath.Join(realDir, "runtime"))
+	t.Setenv("AT_DB_PATH", filepath.Join(realDir, "test.db"))
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.DataDir != realDir {
+		t.Fatalf("DataDir = %q, want canonical %q", cfg.DataDir, realDir)
+	}
+	if err := cfg.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs with symlinked data dir: %v", err)
+	}
+}
+
+func TestLoadValidatesPublicURL(t *testing.T) {
+	valid := []string{
+		"https://panel.example.com",
+		"https://panel.example.com/prefix",
+		"http://127.0.0.1:8080",
+	}
+	for _, value := range valid {
+		t.Run("valid "+value, func(t *testing.T) {
+			setLoadEnv(t)
+			t.Setenv("AT_PUBLIC_URL", value)
+			if _, err := Load(); err != nil {
+				t.Fatalf("valid public URL rejected: %v", err)
+			}
+		})
+	}
+	invalid := []string{
+		"panel.example.com",
+		"ftp://panel.example.com",
+		"https://user:pass@panel.example.com",
+		"https://panel.example.com/?x=1",
+		"https://panel.example.com/#frag",
+		"https://panel.example.com/ bad",
+		"https://*",
+		"https://panel.example.com:99999",
+	}
+	for _, value := range invalid {
+		t.Run("invalid "+value, func(t *testing.T) {
+			setLoadEnv(t)
+			t.Setenv("AT_PUBLIC_URL", value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("invalid public URL accepted: %q", value)
+			}
+		})
 	}
 }

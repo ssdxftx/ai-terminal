@@ -2,10 +2,14 @@ package sandbox
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // mountPoints returns the mount targets visible in this mount namespace.
@@ -18,14 +22,55 @@ func mountPoints() map[string]struct{} {
 	return mounts
 }
 
+const (
+	maxMountInfoBytes = 64 << 20
+	mountCacheTTL     = 2 * time.Second
+)
+
+var mountCache struct {
+	mu     sync.Mutex
+	at     time.Time
+	mounts map[string]struct{}
+}
+
 // mountPointsChecked returns the mount targets or an error when the kernel
-// mount table cannot be read. Destructive and data-bearing operations use this
-// variant so a restricted /proc cannot silently downgrade the boundary to a
-// st_dev comparison.
+// mount table cannot be read. Read paths share a very short cache; destructive
+// operations use mountPointsFresh so a newly added mount is never missed.
 func mountPointsChecked() (map[string]struct{}, error) {
-	data, err := os.ReadFile("/proc/self/mountinfo")
+	return mountPointsCached(false)
+}
+
+func mountPointsFresh() (map[string]struct{}, error) {
+	return mountPointsCached(true)
+}
+
+func mountPointsCached(fresh bool) (map[string]struct{}, error) {
+	mountCache.mu.Lock()
+	defer mountCache.mu.Unlock()
+	if !fresh && mountCache.mounts != nil && time.Since(mountCache.at) < mountCacheTTL {
+		return mountCache.mounts, nil
+	}
+	mounts, err := readMountPoints()
 	if err != nil {
 		return nil, err
+	}
+	mountCache.mounts = mounts
+	mountCache.at = time.Now()
+	return mounts, nil
+}
+
+func readMountPoints() (map[string]struct{}, error) {
+	f, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxMountInfoBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxMountInfoBytes {
+		return nil, fmt.Errorf("mountinfo exceeds %d bytes", maxMountInfoBytes)
 	}
 	out := make(map[string]struct{})
 	for _, line := range strings.Split(string(data), "\n") {

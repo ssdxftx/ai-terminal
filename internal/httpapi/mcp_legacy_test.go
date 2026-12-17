@@ -165,6 +165,65 @@ func TestLegacySSETransport(t *testing.T) {
 	}
 }
 
+func TestLegacyMessageRejectsConflictingSessionIDs(t *testing.T) {
+	env := newTestEnv(t)
+	env.do(t, "POST", "/api/register", map[string]string{"username": "admin", "password": "password123"}, nil)
+	keyA := env.createKey(t, []string{"fs_read"})
+	keyB := env.createKey(t, []string{"fs_read"})
+
+	victim, closeA := openLegacySession(t, env, keyA)
+	defer closeA()
+	attacker, closeB := openLegacySession(t, env, keyB)
+	defer closeB()
+
+	req, err := http.NewRequest("POST", env.srv.URL+"/message?sessionId="+url.QueryEscape(victim), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+keyB)
+	req.Header.Set("Mcp-Session-Id", attacker)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func openLegacySession(t *testing.T, env *testEnv, secret string) (string, func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	req, _ := http.NewRequestWithContext(ctx, "GET", env.srv.URL+"/sse", nil)
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set("Accept", "text/event-stream")
+	stream, err := env.client.Do(req)
+	if err != nil {
+		cancel()
+		t.Fatalf("open sse: %v", err)
+	}
+	reader := bufio.NewReader(stream.Body)
+	endpoint := readSSEData(t, reader, "sessionId=")
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		stream.Body.Close()
+		cancel()
+		t.Fatalf("parse endpoint %q: %v", endpoint, err)
+	}
+	sessionID := u.Query().Get("sessionId")
+	if sessionID == "" {
+		stream.Body.Close()
+		cancel()
+		t.Fatalf("missing sessionId in %q", endpoint)
+	}
+	return sessionID, func() {
+		stream.Body.Close()
+		cancel()
+	}
+}
+
 func TestLegacySSERequiresAuth(t *testing.T) {
 	env := newTestEnv(t)
 	resp, err := env.client.Get(env.srv.URL + "/sse")

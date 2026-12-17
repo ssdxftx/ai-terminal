@@ -25,8 +25,8 @@ func (m *Manager) Stats(ctx context.Context) (*Stats, error) {
 		return m.localStats(ctx)
 	}
 	m.lifecycle.RLock()
+	defer m.lifecycle.RUnlock()
 	meta, err := m.ensure(ctx, false)
-	m.lifecycle.RUnlock()
 	if err != nil {
 		return nil, err
 	}

@@ -53,16 +53,26 @@ func (s *Store) CreateJobLimited(id, sandbox, command string, createdAt int64, o
 
 // FinishJob marks a job finished successfully.
 func (s *Store) FinishJob(id string, exitCode int64, finishedAt int64) error {
-	return s.SetJobFinished(id, "finished", exitCode, finishedAt)
+	_, err := s.SetJobFinished(id, "finished", exitCode, finishedAt)
+	return err
 }
 
-// SetJobFinished updates a job's terminal status and exit code.
-func (s *Store) SetJobFinished(id, status string, exitCode int64, finishedAt int64) error {
+// SetJobFinished updates a job's terminal status and exit code. It reports
+// whether the row was still running and transitioned; false with a nil error
+// means another caller already finalized the job.
+func (s *Store) SetJobFinished(id, status string, exitCode int64, finishedAt int64) (bool, error) {
 	// Never overwrite a terminal state. A delayed exit marker or a reconciler
 	// must not turn a killed/failed job back into finished.
-	_, err := s.db.Exec(`UPDATE jobs SET status=?, exit_code=?, finished_at=? WHERE id=? AND status='running'`,
+	res, err := s.db.Exec(`UPDATE jobs SET status=?, exit_code=?, finished_at=? WHERE id=? AND status='running'`,
 		status, exitCode, finishedAt, id)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 const jobColumns = `id, sandbox, command, status, exit_code, created_at, finished_at, user_id, key_id`
@@ -101,8 +111,56 @@ func (s *Store) GetJob(id string) (*Job, error) {
 	return scanJob(s.db.QueryRow(`SELECT `+jobColumns+` FROM jobs WHERE id=?`, id))
 }
 
+// JobRuntimeFile identifies the control-created runtime file inode for a job
+// so shared-mount files cannot be attributed to a job by name alone.
+type JobRuntimeFile struct {
+	Ext string
+	Dev int64
+	Ino int64
+}
+
+// SetJobRuntimeFile records the inode identity for a job runtime file.
+func (s *Store) SetJobRuntimeFile(jobID, ext string, dev, ino int64) error {
+	_, err := s.db.Exec(`INSERT INTO job_runtime_files(job_id, ext, dev, ino) VALUES(?,?,?,?)
+		ON CONFLICT(job_id, ext) DO UPDATE SET dev=excluded.dev, ino=excluded.ino`,
+		jobID, ext, dev, ino)
+	return err
+}
+
+// DeleteJobRuntimeFiles removes stored inode identities for a job.
+func (s *Store) DeleteJobRuntimeFiles(jobID string) error {
+	_, err := s.db.Exec(`DELETE FROM job_runtime_files WHERE job_id = ?`, jobID)
+	return err
+}
+
+// ListJobRuntimeFiles returns all recorded job runtime file identities keyed by
+// job id and extension.
+func (s *Store) ListJobRuntimeFiles() (map[string]map[string]JobRuntimeFile, error) {
+	rows, err := s.db.Query(`SELECT job_id, ext, dev, ino FROM job_runtime_files`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]map[string]JobRuntimeFile)
+	for rows.Next() {
+		var id string
+		var f JobRuntimeFile
+		if err := rows.Scan(&id, &f.Ext, &f.Dev, &f.Ino); err != nil {
+			return nil, err
+		}
+		if out[id] == nil {
+			out[id] = make(map[string]JobRuntimeFile)
+		}
+		out[id][f.Ext] = f
+	}
+	return out, rows.Err()
+}
+
 // DeleteJob removes a job row.
 func (s *Store) DeleteJob(id string) error {
+	if _, err := s.db.Exec(`DELETE FROM job_runtime_files WHERE job_id = ?`, id); err != nil {
+		return err
+	}
 	_, err := s.db.Exec(`DELETE FROM jobs WHERE id = ?`, id)
 	return err
 }
@@ -123,6 +181,12 @@ func (s *Store) ListJobs(limit int) ([]*Job, error) {
 func (s *Store) ListJobsForUser(userID int64, limit int) ([]*Job, error) {
 	return s.queryJobs(`SELECT `+jobColumns+` FROM jobs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`,
 		userID, normalizeJobLimit(limit))
+}
+
+// ListJobsForUserAll returns every retained job row for a user. Account
+// cleanup uses it to find running jobs without scanning terminal history.
+func (s *Store) ListJobsForUserAll(userID int64) ([]*Job, error) {
+	return s.queryJobs(`SELECT `+jobColumns+` FROM jobs WHERE user_id = ? ORDER BY created_at DESC`, userID)
 }
 
 func (s *Store) queryJobs(query string, args ...any) ([]*Job, error) {
@@ -180,6 +244,11 @@ func IsUniqueViolation(err error) bool {
 	}
 	// SQLITE_CONSTRAINT_PRIMARYKEY and SQLITE_CONSTRAINT_UNIQUE.
 	return se.Code() == 1555 || se.Code() == 2067
+}
+
+// ListRunningJobsForUser returns running jobs owned by userID.
+func (s *Store) ListRunningJobsForUser(userID int64) ([]*Job, error) {
+	return s.queryJobs(`SELECT `+jobColumns+` FROM jobs WHERE user_id = ? AND status = 'running' ORDER BY created_at ASC, id ASC`, userID)
 }
 
 // ListRunningJobs returns running jobs for reconciliation.
@@ -260,6 +329,56 @@ func (s *Store) FailRunningJobs(sandbox string, exitCode int64, finishedAt int64
 // accounting must see every retained job file, not just the newest page.
 func (s *Store) ListJobIDsForUser(userID int64) ([]string, error) {
 	rows, err := s.db.Query(`SELECT id FROM jobs WHERE user_id = ? ORDER BY created_at DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// ListJobIDs returns every retained job id. Runtime cleanup uses it to find
+// files whose database row has already been removed.
+func (s *Store) ListJobIDs() ([]string, error) {
+	rows, err := s.db.Query(`SELECT id FROM jobs`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// CountFinishedJobsForUser reports how many terminal jobs a user retains.
+func (s *Store) CountFinishedJobsForUser(userID int64) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM jobs WHERE user_id = ? AND status != 'running'`, userID).Scan(&n)
+	return n, err
+}
+
+// ListExcessFinishedJobsForUser returns terminal jobs beyond the newest keep
+// rows. History cleanup uses it to bound per-user storage accounting work.
+func (s *Store) ListExcessFinishedJobsForUser(userID int64, keep int) ([]string, error) {
+	if keep < 0 {
+		keep = 0
+	}
+	rows, err := s.db.Query(`SELECT id FROM jobs
+		WHERE user_id = ? AND status != 'running'
+		ORDER BY created_at DESC LIMIT -1 OFFSET ?`, userID, keep)
 	if err != nil {
 		return nil, err
 	}

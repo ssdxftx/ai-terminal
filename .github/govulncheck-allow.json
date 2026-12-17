@@ -1,0 +1,9 @@
+{
+  "advisories": [
+    {
+      "id": "GO-2026-7067",
+      "reason": "Docker v28.5.2 Swarm overlay issue; this project does not use Swarm and no fixed release is available.",
+      "review_by": "2027-06-30"
+    }
+  ]
+}

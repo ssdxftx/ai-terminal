@@ -20,6 +20,7 @@ import (
 const (
 	maxArchiveBytes      = 512 << 20
 	maxArchiveFiles      = 20000
+	maxArchiveEntries    = 100000
 	maxArchiveCount      = 32
 	maxArchiveTotalBytes = 2 << 30
 	maxArchiveBaseBytes  = 160
@@ -31,11 +32,13 @@ const (
 // PrepareDownload returns a downloadable path. Files are returned unchanged;
 // directories are packed into a tar.gz archive in the private runtime dir.
 func (m *Manager) PrepareDownload(ctx context.Context, rel string) (string, bool, error) {
+	m.lifecycle.RLock()
+	defer m.lifecycle.RUnlock()
 	name, err := normalizeRel(rel)
 	if err != nil {
 		return "", false, err
 	}
-	if err := m.ensureMountBoundary(name); err != nil {
+	if err := m.ensureResolvedMountBoundary(name); err != nil {
 		return "", false, err
 	}
 	root, err := m.openWorkspaceRoot()
@@ -68,6 +71,8 @@ func (m *Manager) PrepareDownload(ctx context.Context, rel string) (string, bool
 
 // OpenTransfer opens an archive created by PrepareDownload.
 func (m *Manager) OpenTransfer(name string) (*os.File, os.FileInfo, error) {
+	m.lifecycle.RLock()
+	defer m.lifecycle.RUnlock()
 	if name == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." || !strings.HasSuffix(name, ".tar.gz") {
 		return nil, nil, ErrNotExist
 	}
@@ -133,24 +138,51 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 		modTime time.Time
 	}
 	entries := make([]archiveEntry, 0, 64)
-	mounts, err := mountPointsChecked()
+	mounts, err := mountPointsFresh()
 	if err != nil {
 		return "", fmt.Errorf("read mount table: %w", err)
 	}
 	canonicalRoot := canonicalMountPath(wsRoot.Name())
-	if rel != "." && mountWithinCanonical(mounts, canonicalRoot, filepath.Join(canonicalRoot, rel)) {
-		return "", ErrCrossDevice
+	if rel != "." {
+		target := resolvedMountBoundaryTarget(canonicalRoot, filepath.FromSlash(rel))
+		if mountWithinCanonical(mounts, canonicalRoot, target) {
+			return "", ErrCrossDevice
+		}
 	}
 	var total int64
-	err = fs.WalkDir(wsRoot.FS(), rel, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+	entriesScanned := 0
+	// The walk skips the root entry, but the archive must still contain the
+	// selected directory itself. Otherwise an empty directory produces an
+	// archive with no entries at all.
+	if rootInfo, statErr := wsRoot.Lstat(rel); statErr != nil {
+		return "", statErr
+	} else if rootInfo.Mode()&fs.ModeSymlink != 0 {
+		return "", ErrNotExist
+	} else if rootInfo.IsDir() || rootInfo.Mode().IsRegular() {
+		rootName := base
+		if rootInfo.IsDir() {
+			rootName += "/"
 		}
-		if err := ctx.Err(); err != nil {
-			return err
+		headerBytes := int64(len(rootName)) + maxArchiveBaseBytes
+		if len(rootName) > 100 {
+			headerBytes += int64(len(rootName)) + 1024
 		}
-		if p == rel {
-			return nil
+		total += headerBytes
+		if !rootInfo.IsDir() {
+			total += rootInfo.Size()
+		}
+		if total > maxArchiveBytes {
+			return "", errors.New("directory exceeds archive size limit")
+		}
+		entries = append(entries, archiveEntry{
+			path: rel, name: rootName, isDir: rootInfo.IsDir(),
+			size: rootInfo.Size(), mode: rootInfo.Mode().Perm(), modTime: rootInfo.ModTime(),
+		})
+	}
+	err = walkRoot(ctx, wsRoot, rel, func(p string, d fs.DirEntry) error {
+		entriesScanned++
+		if entriesScanned > maxArchiveEntries {
+			return errors.New("directory contains too many entries")
 		}
 		if isMountPoint(mounts, filepath.Join(canonicalRoot, filepath.FromSlash(p))) {
 			if d.IsDir() {
@@ -169,6 +201,9 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 		}
 		info, err := d.Info()
 		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
 			return err
 		}
 		if !info.IsDir() && !info.Mode().IsRegular() {
@@ -182,9 +217,13 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 		if info.IsDir() {
 			archiveName += "/"
 		}
-		// Count tar headers as well as file bodies. A directory tree full of
-		// empty entries otherwise has no byte budget at all.
-		total += int64(len(archiveName)) + maxArchiveBaseBytes
+		// Count tar headers as well as file bodies. Long names also produce
+		// PAX extended headers, so reserve an extra name-sized block.
+		headerBytes := int64(len(archiveName)) + maxArchiveBaseBytes
+		if len(archiveName) > 100 {
+			headerBytes += int64(len(archiveName)) + 1024
+		}
+		total += headerBytes
 		if !info.IsDir() {
 			total += info.Size()
 		}
@@ -209,7 +248,11 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 	if keepLimit < 1 {
 		keepLimit = 1
 	}
-	disk, count := m.cleanupArchives(rtRoot, keepLimit)
+	disk, count, err := m.cleanupArchives(rtRoot, keepLimit)
+	if err != nil {
+		m.archiveMu.Unlock()
+		return "", fmt.Errorf("scan existing archives: %w", err)
+	}
 	if count+m.archiveActive >= maxArchiveCount {
 		m.archiveMu.Unlock()
 		return "", errors.New("too many archives; older archives could not be removed")
@@ -219,11 +262,12 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 		return "", errors.New("archive storage limit exceeded")
 	}
 	m.archiveReserved += total
+	reserved := total
 	m.archiveActive++
 	m.archiveMu.Unlock()
 	defer func() {
 		m.archiveMu.Lock()
-		m.archiveReserved -= total
+		m.archiveReserved -= reserved
 		if m.archiveActive > 0 {
 			m.archiveActive--
 		}
@@ -253,7 +297,7 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 			// replaced by a FIFO or device after the walk, abort instead of
 			// leaving a header without its data in the tar stream.
 			var openErr error
-			f, _, openErr = openRegularFile(wsRoot, filepath.FromSlash(e.path), os.O_RDONLY)
+			f, _, openErr = openRegularFileNoSymlinks(wsRoot, filepath.FromSlash(e.path), os.O_RDONLY)
 			if openErr != nil {
 				err = openErr
 				break
@@ -312,9 +356,38 @@ func (m *Manager) archiveDir(ctx context.Context, rel string) (string, error) {
 		_ = rtRoot.Remove(outName)
 		return "", err
 	}
+	// The reservation was based on uncompressed sizes and header estimates.
+	// Correct it with the actual compressed file size before publishing it.
+	if st, statErr := rtRoot.Stat(outName); statErr == nil {
+		actual := st.Size()
+		m.archiveMu.Lock()
+		diskNow, _, scanErr := m.cleanupArchives(rtRoot, maxArchiveCount)
+		if scanErr != nil {
+			m.archiveMu.Unlock()
+			_ = rtRoot.Remove(outName)
+			return "", fmt.Errorf("scan existing archives: %w", scanErr)
+		}
+		delta := actual - reserved
+		if diskNow+m.archiveReserved+delta > maxArchiveTotalBytes {
+			m.archiveMu.Unlock()
+			_ = rtRoot.Remove(outName)
+			return "", errors.New("archive storage limit exceeded")
+		}
+		m.archiveReserved += delta
+		m.archiveMu.Unlock()
+		reserved = actual
+	}
 	if err := rtRoot.Rename(outName, finalName); err != nil {
 		_ = rtRoot.Remove(outName)
 		return "", err
+	}
+	// The published archive is now counted by cleanupArchives. Drop its
+	// reservation so the next create does not count it twice.
+	if reserved > 0 {
+		m.archiveMu.Lock()
+		m.archiveReserved -= reserved
+		m.archiveMu.Unlock()
+		reserved = 0
 	}
 	return name, nil
 }
@@ -339,13 +412,13 @@ func randomSuffix() string {
 	return token
 }
 
-func (m *Manager) cleanupArchives(root *os.Root, retain int) (int64, int) {
+func (m *Manager) cleanupArchives(root *os.Root, retain int) (int64, int, error) {
 	if retain <= 0 || retain > maxArchiveCount {
 		retain = maxArchiveCount
 	}
 	dir, err := root.Open("transfers")
 	if err != nil {
-		return 0, maxArchiveCount
+		return 0, maxArchiveCount, err
 	}
 	type archiveEntry struct {
 		name    string
@@ -360,7 +433,7 @@ func (m *Manager) cleanupArchives(root *os.Root, retain int) (int64, int) {
 			scanned++
 			if scanned > maxRuntimeScanEntries {
 				_ = dir.Close()
-				return 0, maxArchiveCount
+				return 0, maxArchiveCount, fmt.Errorf("archive scan exceeds %d entries", maxRuntimeScanEntries)
 			}
 			name := e.Name()
 			info, err := e.Info()
@@ -382,7 +455,11 @@ func (m *Manager) cleanupArchives(root *os.Root, retain int) (int64, int) {
 			entries = append(entries, archiveEntry{name: name, modTime: info.ModTime(), size: info.Size()})
 		}
 		if readErr != nil {
-			break
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			_ = dir.Close()
+			return 0, maxArchiveCount, readErr
 		}
 		if len(batch) == 0 {
 			break
@@ -435,5 +512,5 @@ func (m *Manager) cleanupArchives(root *os.Root, retain int) (int64, int) {
 			break
 		}
 	}
-	return total, len(keep)
+	return total, len(keep), nil
 }

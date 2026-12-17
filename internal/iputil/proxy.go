@@ -89,12 +89,38 @@ func (t *TrustedProxies) ClientIP(r *http.Request) string {
 	if !t.TrustsIP(peer) {
 		return host
 	}
-	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		var chain []net.IP
+	const (
+		maxForwardedEntries = 64
+		maxForwardedBytes   = 8192
+	)
+	var chain []net.IP
+	total := 0
+	for _, forwarded := range r.Header.Values("X-Forwarded-For") {
+		total += len(forwarded)
+		if total > maxForwardedBytes {
+			// Never use a partially parsed chain: the entries that were
+			// dropped may include the address the trusted proxy appended.
+			return host
+		}
 		for _, part := range strings.Split(forwarded, ",") {
+			if len(chain) >= maxForwardedEntries {
+				// The chain exceeds the bound. Fail closed to the immediate
+				// peer instead of trusting an attacker-controlled prefix.
+				return host
+			}
 			if ip := net.ParseIP(strings.TrimSpace(part)); ip != nil {
 				chain = append(chain, ip)
 			}
+		}
+	}
+	if len(chain) > 0 {
+		rightmost := chain[len(chain)-1]
+		if !rightmost.Equal(peer) && t.TrustsIP(rightmost) {
+			// The proxy appended a client address that falls inside the
+			// trusted CIDR. Walking further left would reach a value the
+			// client prepended, so the rightmost forwarded address is the
+			// only defensible choice.
+			return rightmost.String()
 		}
 		chain = append(chain, peer)
 		for i := len(chain) - 1; i >= 0; i-- {
@@ -102,6 +128,7 @@ func (t *TrustedProxies) ClientIP(r *http.Request) string {
 				return chain[i].String()
 			}
 		}
+		return rightmost.String()
 	}
 	// X-Real-IP is not part of the forwarding chain and cannot be validated.
 	// Trusting it when X-Forwarded-For is absent would let a client that talks
