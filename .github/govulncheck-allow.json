@@ -4,6 +4,31 @@
       "id": "GO-2026-7067",
       "reason": "Docker v28.5.2 Swarm overlay issue; this project does not use Swarm and no fixed release is available.",
       "review_by": "2027-06-30"
+    },
+    {
+      "id": "GO-2026-4883",
+      "reason": "Moby daemon plugin privilege validation code is not used by this Docker API client; govulncheck reports no called symbols.",
+      "review_by": "2027-06-30"
+    },
+    {
+      "id": "GO-2026-4887",
+      "reason": "Moby daemon AuthZ plugin code is not used by this Docker API client; govulncheck reports no called symbols.",
+      "review_by": "2027-06-30"
+    },
+    {
+      "id": "GO-2026-5617",
+      "reason": "Moby daemon docker-cp code is not used by this Docker API client; govulncheck reports no called symbols.",
+      "review_by": "2027-06-30"
+    },
+    {
+      "id": "GO-2026-5668",
+      "reason": "Moby daemon docker-cp code is not used by this Docker API client; govulncheck reports no called symbols.",
+      "review_by": "2027-06-30"
+    },
+    {
+      "id": "GO-2026-5746",
+      "reason": "Moby daemon archive extraction code is not used by this Docker API client; govulncheck reports no called symbols.",
+      "review_by": "2027-06-30"
     }
   ]
 }
